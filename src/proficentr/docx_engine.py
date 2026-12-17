@@ -12,7 +12,7 @@ import tempfile
 from zipfile import ZipFile, BadZipFile, ZIP_STORED, ZIP_DEFLATED
 
 from defusedxml import ElementTree as SafeXML
-from docxtpl import DocxTemplate
+from docform import DocxTemplate
 from docx.opc.constants import NAMESPACE as NS, RELATIONSHIP_TYPE as RT
 from jinja2 import StrictUndefined, nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment

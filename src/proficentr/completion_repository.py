@@ -10,7 +10,7 @@ import sqlite3
 from uuid import uuid4
 
 from docx import Document
-from docxtpl import DocxTemplate
+from docform import DocxTemplate
 from jinja2 import nodes
 from proficentr.attestation_repository import AttestationRepository
 from proficentr.attestations import RESULTS
