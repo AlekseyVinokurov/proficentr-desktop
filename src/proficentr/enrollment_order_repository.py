@@ -267,7 +267,7 @@ class EnrollmentOrderRepository:
         # Mixed periods must be visible per student, never substituted by group dates.
         if any(len({t[key] for t in trainings}) > 1 for key in ('start_date','end_date')):
             from jinja2 import nodes
-            from docxtpl import DocxTemplate
+            from docform import DocxTemplate
             from proficentr.docx_engine import RestrictedEnvironment
             dates = set()
             for name, data in validate_package(read_docx(source.path)).items():
