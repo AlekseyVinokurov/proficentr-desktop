@@ -1,4 +1,5 @@
 """CI-only end-to-end frozen helper test, using synthetic data and ephemeral signing key."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -86,6 +87,7 @@ def check_failures(root, helper, work, name, install, storage, password, pid, ta
             assert (test / "interrupted").exists()
         else:
             assert (test / "started").exists()
+            assert updater.ROLLBACK_VERIFIED in (test / "result.txt").read_text(encoding="utf-8")
         with Database(storage.database_path) as db:
             db.access.login("Synthetic", password)
             assert not db.connection.execute("SELECT 1 FROM sqlite_master WHERE name='failed_migration'").fetchone()
@@ -107,7 +109,7 @@ def check_upgrade(root, bundle):
         database.MIGRATIONS = MIGRATIONS
     env = dict(os.environ, PROFICENTR_DATA_DIR=str(legacy.root))
     subprocess.run([str(bundle / "Proficentr.exe"), "--smoke-test"], env=env, check=True, timeout=90)
-    with sqlite3.connect(legacy.database_path) as db:
+    with closing(sqlite3.connect(legacy.database_path)) as db:
         assert db.execute("SELECT max(version) FROM schema_migrations").fetchone() == (len(MIGRATIONS),)
         assert db.execute("SELECT state FROM program_revisions WHERE id=?", (program.id,)).fetchone() == ("review",)
     assert list(legacy.database_path.parent.glob("migration-backups/*.sqlite3"))

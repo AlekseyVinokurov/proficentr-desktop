@@ -1,12 +1,12 @@
 """Signed update handoff and rollback before the new process admits users."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 import hashlib
 import sqlite3
 import tempfile
 
 from proficentr import settings, updates
-from proficentr.backups import _snapshot, verify, DATABASE
-from proficentr.storage import Storage
+from proficentr.backups import _digest, _files, _snapshot, _validate_database, verify, DATABASE
+from proficentr.storage import DIRECTORIES, Storage
 
 import ctypes
 import json
@@ -17,6 +17,13 @@ import subprocess  # nosec B404 # explicit signed onedir executable paths, no sh
 import sys
 import time
 import uuid
+
+
+ROLLBACK_VERIFIED = "Прежняя версия, база и файлы хранилища восстановлены и проверены."
+
+
+class UpdateRolledBack(RuntimeError):
+    """Only raised after both the application and storage have been verified."""
 
 
 def wait_for_exit(pid: int, timeout: int = 60) -> None:
@@ -52,9 +59,14 @@ def switch(install: Path, staged: Path, database: Path, work: Path, *, launch=su
     if (work / "accepted").exists():
         raise RuntimeError("Каталог обновления уже использован.")
     process = None
+    launch_attempted = False
+    original = install.stat()
+    executable = install / "Proficentr.exe"
+    digest = _digest(executable) if executable.exists() else None
     install.rename(previous)
     try:
         staged.rename(install)
+        launch_attempted = True
         process = launch([str(install / "Proficentr.exe"), "--update-ready", str(ready)], cwd=install)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
@@ -72,33 +84,62 @@ def switch(install: Path, staged: Path, database: Path, work: Path, *, launch=su
         if process is not None and process.poll() is None:
             process.terminate()
             process.wait(timeout=20)
-        if install.exists():
-            install.rename(work / "failed-version")
-        previous.rename(install)
-        if safety:
-            rollback_database(database, safety)
+        try:
+            if install.exists():
+                install.rename(work / "failed-version")
+            previous.rename(install)
+            if not os.path.samestat(original, install.stat()) or (digest and _digest(executable) != digest):
+                raise RuntimeError("Не удалось проверить прежнюю версию программы.")
+        finally:
+            # Even a failed executable rename must not strand a migrated database.
+            if safety and launch_attempted:
+                from proficentr.instance import storage_lock
+                with storage_lock(database.parent.parent):
+                    rollback_database(database, safety)
+        if safety and launch_attempted:
+            raise UpdateRolledBack("Новая версия не подтвердила запуск. " + ROLLBACK_VERIFIED)
         raise
 
 
-def rollback_database(database, safety):
-    """No business writes are admitted until the helper confirms startup."""
+def _matches(root: Path, name: str, hashes: dict[str, str]) -> bool:
+    if not (root / name).exists():
+        return False
+    actual = {file.relative_to(root).as_posix(): _digest(file) for file in _files(root / name)}
+    return actual == {key: value for key, value in hashes.items() if key.startswith(name + "/")}
+
+
+def rollback_database(database: Path, safety: Path) -> None:
+    """Restore under the storage lease, after the failed process has exited."""
+    root = database.parent.parent
     metadata = verify(safety)
-    current = database.parent
-    with tempfile.TemporaryDirectory(dir=current.parent) as tmp:
-        candidate = Path(tmp) / "database"
-        candidate.mkdir()
-        copy = candidate / database.name
-        shutil.copyfile(safety / DATABASE, copy)
-        with copy.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != metadata["files"][DATABASE]:
-                raise ValueError("Ошибка проверки базы перед откатом.")
-        failed = current.with_name("database.failed-" + uuid.uuid4().hex)
-        current.rename(failed)
-        try:
-            candidate.rename(current)
-        except BaseException:
-            failed.rename(current)
-            raise
+    if root / DATABASE != database or Path(metadata["settings"]["data_directory"]) != root:
+        raise ValueError("Копия не соответствует хранилищу обновления.")
+    hashes = metadata["files"]
+    # Never overlay the snapshot with WAL, SHM or a journal from the failed migration.
+    changed = ["database"] + [name for name in DIRECTORIES[1:] if not _matches(root, name, hashes)]
+    failed = root / ("database.failed-" + uuid.uuid4().hex)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp)
+        for name in changed:
+            shutil.copytree(safety / name, stage / name, symlinks=True)
+            if not _matches(stage, name, hashes):
+                raise ValueError("Ошибка проверки файлов перед откатом.")
+        failed.mkdir()
+        with ExitStack() as undo:
+            for name in changed:
+                current = root / name
+                if current.exists():
+                    current.rename(failed / name)
+                    undo.callback((failed / name).rename, current)
+                (stage / name).rename(current)
+                undo.callback(current.rename, stage / name)
+            if not all(_matches(root, name, hashes) for name in DIRECTORIES):
+                raise ValueError("После отката не совпадают контрольные суммы файлов.")
+            _validate_database(root, hashes)
+            backups = failed / "database" / "migration-backups"
+            if backups.is_dir():
+                backups.rename(database.parent / backups.name)
+            undo.pop_all()
 
 
 def validate_restart(ready):
@@ -191,9 +232,11 @@ def apply(plan_path: Path) -> int:
             switch(install, staged, database, work, safety=safety)
         message = "Обновление установлено. Предыдущая версия сохранена."
         result = 0
-    except Exception:
+    except Exception as error:
         message = ("Обновление не завершено. Проверьте каталог программы, .previous и резервную копию "
                    "в папке с суффиксом -safety перед повторным запуском.")
+        if isinstance(error, UpdateRolledBack):
+            message = str(error)
         result = 1
         if sys.platform == "win32":
             ctypes.windll.user32.MessageBoxW(None, message, "Proficentr — обновление", 0x10)

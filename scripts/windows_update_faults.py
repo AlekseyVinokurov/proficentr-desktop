@@ -1,4 +1,5 @@
 """Faults for the isolated CI helper only. Never imported by the application."""
+from contextlib import closing
 import ctypes
 from pathlib import Path
 import sqlite3
@@ -27,7 +28,9 @@ def inject_fault():
 
         def fail_after_migration(install, staged, database, folder, *, safety):
             def launch(args, cwd):
-                with sqlite3.connect(database) as db:
+                # A transaction context alone leaves the Windows file handle open.
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute("PRAGMA journal_mode=WAL")
                     db.execute("CREATE TABLE failed_migration(id INTEGER)")
                 (work / "started").touch()
                 return subprocess.Popen([args[0], "--update-probe", str(work / "absent.sqlite3")], cwd=cwd)

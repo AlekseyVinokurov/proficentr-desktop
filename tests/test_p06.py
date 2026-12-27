@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -162,6 +164,7 @@ def test_update_permit_signature_and_migration_rollback(store, signed, tmp_path,
     install = tmp_path / "app"
     install.mkdir()
     (install / "old").touch()
+    (install / "Proficentr.exe").write_bytes(b"old executable")
     db = store.storage.database_path
     store.session.login("Оператор", store.password)
     with pytest.raises(PermissionError):
@@ -174,6 +177,8 @@ def test_update_permit_signature_and_migration_rollback(store, signed, tmp_path,
     updater._consume(db, plan.read_bytes())
     with pytest.raises(PermissionError):
         updater._consume(db, plan.read_bytes())
+    attachment = store.storage.root / "attachments" / "example.docx"
+    attachment.write_bytes(b"original attachment")
     safety = updater._snapshot(store.storage, tmp_path / "safety")
     staged = updates.unpack(archive, details, work / "verified")
     monkeypatch.setattr(updater.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
@@ -183,11 +188,14 @@ def test_update_permit_signature_and_migration_rollback(store, signed, tmp_path,
         with connection:
             connection.execute("CREATE TABLE bad_migration(id INTEGER)")
         connection.close()
+        attachment.write_bytes(b"changed during startup")
         return SimpleNamespace(poll=lambda: 1)
 
     with pytest.raises(RuntimeError, match="подтвердила"):
         updater.switch(install, staged, db, work, launch=fail_start, safety=safety)
     assert (install / "old").exists()
+    assert (install / "Proficentr.exe").read_bytes() == b"old executable"
+    assert attachment.read_bytes() == b"original attachment"
     with Database(db) as restored:
         restored.access.login("Управление", store.password)
         assert not restored.connection.execute("SELECT 1 FROM sqlite_master WHERE name='bad_migration'").fetchone()
@@ -323,3 +331,51 @@ def test_restore_preserves_local_windows_configuration(store, monkeypatch):
     store.backups.restore(store.backups.run())
     assert settings.configured_directory() == root
     assert config.read_bytes() == original
+
+
+def test_rollback_captures_committed_wal_and_isolates_failed_wal(store, tmp_path):
+    path = store.storage.database_path
+    wal = Path(str(path) + "-wal")
+    with store.db.connection as db:
+        db.execute("INSERT INTO training_center(id,full_name) VALUES(1,'Synthetic center')")
+    assert wal.stat().st_size > 32
+    snapshot = updater._snapshot(store.storage, tmp_path / "safety")
+    store.db.close()
+    # A terminated child leaves committed migration frames without a clean checkpoint.
+    child = subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL").fetchone()
+db.execute("BEGIN IMMEDIATE")
+db.execute("CREATE TABLE failed_migration(id INTEGER)")
+db.execute("UPDATE training_center SET full_name='Changed'")
+db.commit()
+os._exit(23)
+""", str(path)], timeout=15)
+    assert child.returncode == 23 and wal.stat().st_size > 32
+    updater.rollback_database(path, snapshot)
+    assert not wal.exists() and not Path(str(path) + "-shm").exists()
+    with Database(path) as restored:
+        restored.access.login("Управление", store.password)
+        assert restored.connection.execute("SELECT full_name FROM training_center").fetchone() == ("Synthetic center",)
+        assert not restored.connection.execute("SELECT 1 FROM sqlite_master WHERE name='failed_migration'").fetchone()
+
+
+def test_rollback_reverts_swap_on_failed_live_verification(store, tmp_path, monkeypatch):
+    path = store.storage.database_path
+    attachment = store.storage.root / "attachments" / "sample.txt"
+    attachment.write_bytes(b"before")
+    snapshot = updater._snapshot(store.storage, tmp_path / "safety")
+    attachment.write_bytes(b"later")
+    store.db.close()
+    before = path.read_bytes()
+
+    def reject(root, hashes):
+        assert root == store.storage.root and attachment.read_bytes() == b"before"
+        raise ValueError("Failed integrity check")
+
+    monkeypatch.setattr(updater, "_validate_database", reject)
+    with pytest.raises(ValueError, match="Failed integrity check"):
+        updater.rollback_database(path, snapshot)
+    assert path.read_bytes() == before and attachment.read_bytes() == b"later"
+    assert verify(snapshot)["files"]
