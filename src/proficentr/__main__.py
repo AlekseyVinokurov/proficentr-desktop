@@ -5,13 +5,39 @@ from contextlib import ExitStack
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QLibraryInfo, QTranslator
-from PySide6.QtGui import QFontMetrics
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QLibraryInfo, QTranslator, QStandardPaths
+from PySide6.QtGui import QFont, QFontDatabase, QFontMetrics, QIcon
 from PySide6.QtWidgets import QStyle
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from proficentr.services import open_database, prepare_storage
 from proficentr.ui.main_window import MainWindow, SECTIONS
+
+
+def _ensure_cyrillic_font(app: QApplication) -> None:
+    # The Windows offscreen plugin can start without a system font database.
+    if sys.platform != "win32" or QFontMetrics(app.font()).inFontUcs4(ord("Я")):
+        return
+    for folder in QStandardPaths.standardLocations(QStandardPaths.StandardLocation.FontsLocation):
+        for filename in ("segoeui.ttf", "arial.ttf"):
+            path = Path(folder) / filename
+            if not path.is_file():
+                continue
+            font_id = QFontDatabase.addApplicationFont(str(path))
+            if font_id < 0:
+                continue
+            for family in QFontDatabase.applicationFontFamilies(font_id):
+                font = QFont(family)
+                if QFontMetrics(font).inFontUcs4(ord("Я")):
+                    app.setFont(font)
+                    return
+
+
+def _dispose_window(window: MainWindow) -> None:
+    # Also runs on failed startup, before the database and translator go away.
+    window.hide()
+    window.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def main() -> int:
@@ -41,6 +67,7 @@ def main() -> int:
         except Exception:
             return 1
     app = QApplication([sys.argv[0]])
+    _ensure_cyrillic_font(app)
     app.setApplicationName("Proficentr Desktop")
     translator = QTranslator(app)
     translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
@@ -69,7 +96,7 @@ def main() -> int:
                 return 0
             storage = prepare_storage(Path(selected))
         locks.enter_context(storage_lock(storage.root))
-        with open_database(storage) as database:
+        with open_database(storage) as database, ExitStack() as widgets:
             if args.smoke_test and database.connection.session:
                 raise PermissionError("Проверка запуска доступна только для тестовой базы без пользователей.")
             if not args.smoke_test:
@@ -79,6 +106,7 @@ def main() -> int:
                 if not credentials(session, ready=args.update_ready):
                     return 0
             window = MainWindow(database.path, storage, database)
+            widgets.callback(_dispose_window, window)
             window.show()
             if not args.smoke_test:
                 window.settings_page.about_page.schedule_check()
@@ -146,17 +174,16 @@ def main() -> int:
                 if issued.search(state='registered'):
                     issued.export_xlsx('1900-01-01', '9999-12-31')
                 QTimer.singleShot(200, app.quit)
-            result = app.exec()
-            # Dispose Qt children before Python tears down the application and its signal targets.
-            window.deleteLater()
-            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-            return result
+            return app.exec()
     except Exception as error:
         if args.smoke_test:
+            if sys.stderr is not None:
+                print(f"Smoke test failed: {type(error).__name__} at line {error.__traceback__.tb_lineno}", file=sys.stderr)
             return 1
         QMessageBox.critical(None, "Ошибка запуска", f"Не удалось запустить приложение.\n{error}")
         return 1
     finally:
+        app.setWindowIcon(QIcon())
         app.removeTranslator(translator)
         locks.close()
 

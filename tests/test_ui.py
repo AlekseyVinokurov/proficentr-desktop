@@ -66,3 +66,24 @@ def test_settings_transfer_and_restart(tmp_path, monkeypatch):
         assert notices == ["Хранилище перенесено"]
         assert quit_calls == [True]
         window.close()
+
+
+def test_smoke_failure_disposes_window_before_interpreter_shutdown(tmp_path):
+    script = """
+from proficentr import __main__ as entry
+from PySide6.QtWidgets import QApplication
+
+entry.QTranslator.load = lambda *args: False
+result = entry.main()
+assert result == 1
+assert not any(isinstance(w, entry.MainWindow) for w in QApplication.topLevelWidgets())
+raise SystemExit(result)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, "--smoke-test"],
+        env={**os.environ, "PROFICENTR_DATA_DIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1, result.stderr
+    assert "Smoke test failed: RuntimeError" in result.stderr
+    assert "Traceback" not in result.stderr

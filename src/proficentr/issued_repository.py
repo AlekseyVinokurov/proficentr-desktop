@@ -158,7 +158,7 @@ class IssuedDocumentRepository:
         context,basis=self.draft_context(key)
         versions=self.suitable_templates(d); t=next((t for t in versions if t.id==d.template_id),None)
         if t is None and d.template_id is None and len(versions)==1: t=versions[0]
-        if t is None: raise IssuanceError('Выберите активную выпускную форму соответствующего типа в настройках шаблонов.')
+        if t is None: raise IssuanceError('Выберите активную выпускную форму нужного типа. Для подключения откройте «Настройки → Шаблоны документов» или обратитесь к администратору.')
         self.templates.require_complete(t.id,context)
         signature=hashlib.sha256(encoded({'draft':asdict(d),'context':context,'basis':basis,'template':asdict(t)}).encode()).hexdigest()
         return IssueReview(signature,t.id,context,basis)
