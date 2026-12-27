@@ -13,13 +13,14 @@ from xml.etree.ElementTree import Element, SubElement, tostring  # nosec B405 # 
 from zipfile import ZipFile
 
 from defusedxml.ElementTree import fromstring
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import get_column_letter, column_index_from_string
 from openpyxl.utils.datetime import to_excel, MAC_EPOCH, WINDOWS_EPOCH
 from openpyxl.xml.constants import SHEET_MAIN_NS, REL_NS, PKG_REL_NS
 
-from proficentr.frdo_preparation import FrdoPreparationRepository, PreparedRecord, encoded
+from proficentr.frdo_preparation import FrdoPreparationRepository, PreparedRecord, encoded, issuer_identifiers
 from proficentr.frdo_profiles import PROFILES
 from proficentr.frdo_templates import FrdoError, inspect_template, read_xlsx
+from proficentr.frdo_submission import current_export, document_history
 from proficentr.frdo_validation import FIELDS, export_filename
 
 NS = '{' + SHEET_MAIN_NS + '}'
@@ -39,6 +40,11 @@ def _sheet_path(parts):
     if path not in parts or '..' in Path(path).parts:
         raise FrdoError('Не найден безопасный путь листа «Шаблон».')
     return path
+
+
+def _epoch(parts):
+    properties = fromstring(parts["xl/workbook.xml"]).find(NS + "workbookPr")
+    return MAC_EPOCH if properties is not None and properties.get("date1904") in ("1", "true") else WINDOWS_EPOCH
 
 
 def fill_xlsx(source, kind, records, *, structure=None):
@@ -67,8 +73,7 @@ def fill_xlsx(source, kind, records, *, structure=None):
     fields = FIELDS[kind]
     date_columns = {'H', fields['birth']}
     number_columns = {fields['start'], fields['end'], fields['hours']}
-    properties = fromstring(parts['xl/workbook.xml']).find(NS + 'workbookPr')
-    epoch = MAC_EPOCH if properties is not None and properties.get('date1904') in ('1', 'true') else WINDOWS_EPOCH
+    epoch = _epoch(parts)
     columns = [get_column_letter(i + 1) for i in range(len(structure.headers))]
     for row_number in range(2, PROFILES[kind]['last_row'] + 1):
         row = rows.get(row_number)
@@ -206,13 +211,10 @@ class FrdoExportRepository:
         organizations = set()
         for record in records:
             document, snapshot, _, _ = self.preparation._source(record.document_id)
-            center = snapshot['context']['center']
-            ogrn, kpp = center.get('ogrn', ''), center.get('kpp', '')
             try:
-                export_filename(ogrn, kpp, next(iter(years)), 1)
-            except ValueError:
-                raise FrdoError(f'Документ {document.number}: в исторических реквизитах организации нужны ОГРН (13 цифр) и КПП (9 цифр).') from None
-            organizations.add((ogrn, kpp))
+                organizations.add(issuer_identifiers(snapshot, next(iter(years))))
+            except FrdoError as error:
+                raise FrdoError(f"Документ {document.number}: {error}") from None
         if len(organizations) != 1:
             raise FrdoError('Выбранные документы выданы разными организациями. Сформируйте отдельные наборы.')
         ogrn, kpp = organizations.pop()
@@ -265,6 +267,8 @@ class FrdoExportRepository:
 
     def restore(self, package_id, source):
         """Восстановление только отсутствующего файла и только идентичных байтов."""
+        from proficentr.access import require_admin
+        require_admin(self.connection)
         self.storage.require_available()
         package = self.load(package_id)
         try:
@@ -291,6 +295,62 @@ class FrdoExportRepository:
             raise FrdoError('Каталог ФРДО не должен быть символической ссылкой.')
         registered = {p.relative_path for p in self.packages()}
         return tuple(p for p in folder.glob('*/*.xlsx') if p.relative_to(self.storage.root).as_posix() not in registered)
+
+    def _correction_fields(self, package_id, entries):
+        """Compare exported cells, not signatures that also include unrelated card fields."""
+        package = self.load(package_id)
+        data = read_xlsx(self.file(package.id))
+        if sha256(data).hexdigest() != package.sha256:
+            raise FrdoError("Файл пакета изменился при чтении. Восстановите его из копии.")
+        structure = inspect_template(data, package.kind)
+        parts = structure.ooxml
+        sheet = fromstring(parts[_sheet_path(parts)])
+        rows = {int(row.get("r")): row for row in sheet.find(NS + "sheetData")}
+        epoch = _epoch(parts)
+        for entry, record in entries:
+            row_number = entry.position + 2
+            if row_number not in rows:
+                raise FrdoError("В архивном XLSX не найдена строка документа. Проверьте пакет.")
+            previous = {}
+            for cell in rows[row_number]:
+                column = cell.get("r").removesuffix(str(row_number))
+                previous[column] = cell.findtext(NS + "is/" + NS + "t") or cell.findtext(NS + "v") or ""
+            changed = []
+            for column, value in record.cells:
+                if value and column in ("H", FIELDS[package.kind]["birth"]):
+                    value = str(to_excel(datetime.strptime(value, "%d.%m.%Y"), epoch))
+                if previous.get(column, "") != value:
+                    changed.append(structure.headers[column_index_from_string(column) - 1])
+            if not changed:
+                raise FrdoError(f"Документ {record.number} отклонён. Строка XLSX не изменилась. "
+                                "Исправьте сведения или используйте исходный файл из журнала.")
+            yield f"Документ {record.number}, исправления к пакету № {entry.number}: " + ", ".join(changed)
+
+    def _check_repeats(self, records, allow_reexport):
+        previous = []
+        corrections = {}
+        for record in records:
+            history = document_history(self.connection, record.document_id)
+            entry = current_export(history)
+            if not entry:
+                continue
+            prefix = f"Документ {record.number}, пакет № {entry.number}"
+            if entry.state == "accepted":
+                raise FrdoError(f"{prefix} уже принят. Повторная выгрузка оригинала запрещена. "
+                                "Проверьте подтверждение в журнале и уточните порядок исправления в ФРДО.")
+            if entry.state == "sent":
+                raise FrdoError(f"{prefix} направлен. Сначала учтите ответ ФРДО в журнале.")
+            if entry.state == "rejected":
+                if record.signature == entry.signature:
+                    raise FrdoError(f"{prefix} отклонён. Исправьте сведения или используйте исходный файл из журнала.")
+                corrections.setdefault(entry.package_id, []).append((entry, record))
+            else:
+                previous.append(prefix)
+        for package_id, entries in corrections.items():
+            previous.extend(self._correction_fields(package_id, entries))
+        if previous and not allow_reexport:
+            raise PreviousExportError("Эти документы уже включались в XLSX. Прежние файлы останутся неизменными. "
+                                      "Создать новый пакет?\n" + "\n".join(previous))
 
     def create(self, selection, *, allow_reexport=False):
         if self.connection.in_transaction:
@@ -322,18 +382,19 @@ class FrdoExportRepository:
                     raise FrdoError('XLSX не сформирован.\n' + '\n'.join(problems))
                 key = sha256(encoded({'kind': selection.kind, 'year': selection.year, 'ogrn': selection.ogrn,
                     'kpp': selection.kpp, 'records': [(r.document_id, r.signature) for r in selection.records]}).encode()).hexdigest()
-                existing = [p for p in self.packages() if p.request_key == key]
+                existing = [FrdoPackage(*row) for row in self.connection.execute(
+                    PACKAGE_SELECT + ' WHERE request_key=? ORDER BY part_index', (key,))]
                 if existing:
-                    for p in existing:
-                        self.file(p.id)
-                    return sorted(existing, key=lambda p: p.part_index)
-                previous = []
-                for record in selection.records:
-                    numbers = self.connection.execute('SELECT p.number FROM frdo_package_documents d JOIN frdo_packages p ON p.id=d.package_id WHERE d.document_id=? ORDER BY p.number', (record.document_id,)).fetchall()
-                    if numbers:
-                        previous.append(f'Документ {record.number}: пакеты ' + ', '.join(str(n[0]) for n in numbers))
-                if previous and not allow_reexport:
-                    raise PreviousExportError('Эти документы уже включались в XLSX. Прежние файлы останутся неизменными. Создать новый пакет?\n' + '\n'.join(previous))
+                    package_ids = {package.id for package in existing}
+                    for record in selection.records:
+                        entry = current_export(document_history(self.connection, record.document_id))
+                        if entry is None or entry.package_id not in package_ids:
+                            raise FrdoError(f"Документ {record.number}: набор совпадает с прежней версией. "
+                                            "Сверьте действующий пакет и историю в журнале ФРДО.")
+                    for package in existing:
+                        self.file(package.id)
+                    return existing
+                self._check_repeats(selection.records, allow_reexport)
                 number = self.connection.execute('SELECT coalesce(max(number),0) FROM frdo_packages WHERE ogrn=? AND kpp=? AND issue_year=?', (selection.ogrn, selection.kpp, selection.year)).fetchone()[0]
                 result = []
                 for offset in range(0, len(selection.records), capacity(selection.kind)):

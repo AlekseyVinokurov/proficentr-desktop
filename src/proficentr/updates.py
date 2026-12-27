@@ -13,7 +13,8 @@ import zipfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.2.0"
+from proficentr import __version__ as VERSION
+
 REPOSITORY = "AlekseyVinokurov/proficentr-desktop"
 OFFICIAL_URL = "https://github.com/" + REPOSITORY
 API_URL = "https://api.github.com/repos/" + REPOSITORY + "/releases/latest"
@@ -23,10 +24,12 @@ MAX_PACKAGE = 512 * 1024 * 1024
 MAX_UNPACKED = 2 * 1024 * 1024 * 1024
 
 
-def version(value: str) -> tuple[int, int, int]:
-    if not isinstance(value, str) or not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value):
+def version(value: str) -> tuple[int, int, int, int, int]:
+    if not isinstance(value, str) or not re.fullmatch(r"v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.[1-9]\d*)?", value):
         raise ValueError("Требуется стабильная версия X.Y.Z.")
-    return tuple(map(int, value.removeprefix("v").split(".")))
+    base, _, rc = value.removeprefix("v").partition("-rc.")
+    major, minor, patch = map(int, base.split("."))
+    return major, minor, patch, int(not rc), int(rc or 0)
 
 
 def allowed_url(url: str, *, redirect: bool = False) -> bool:
@@ -48,7 +51,7 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def download(url: str, destination: Path, limit: int) -> None:
+def download(url: str, destination: Path, limit: int, *, progress=None) -> None:
     if not allowed_url(url):
         raise ValueError("Источник обновления не разрешён.")
     # Ignore environment proxies; send fixed headers only, never identifiers/configuration.
@@ -63,6 +66,8 @@ def download(url: str, destination: Path, limit: int) -> None:
                 if total > limit or time.monotonic() > deadline:
                     raise ValueError("Превышен размер загрузки.")
                 output.write(chunk)
+                if progress:
+                    progress(total * 100 // limit)
     except Exception:
         destination.unlink(missing_ok=True)
         raise
@@ -73,11 +78,11 @@ def release_info(directory: Path) -> dict | None:
     download(API_URL, path, 1024 * 1024)
     info = json.loads(path.read_bytes())
     if info.get("draft") or info.get("prerelease"):
-        raise ValueError("Релиз не является стабильным.")
+        return None
     tag = info["tag_name"]
     if tag != "v" + tag.removeprefix("v"):
         raise ValueError("Неверный тег релиза.")
-    if version(tag) <= version(VERSION):
+    if "-rc." in tag or version(tag) <= version(VERSION):
         return None
     assets = {}
     for asset in info["assets"]:
@@ -155,7 +160,7 @@ def unpack(package: Path, manifest: dict, destination: Path) -> Path:
         raise
 
 
-def prepare_release(info: dict, directory: Path) -> Path:
+def prepare_release(info: dict, directory: Path, *, progress=None) -> Path:
     assets = info["assets"]
     raw = directory / "manifest.json"
     sig = directory / "manifest.sig"
@@ -163,5 +168,8 @@ def prepare_release(info: dict, directory: Path) -> Path:
     download(assets["manifest.sig"], sig, 64)
     manifest = verify_manifest(raw.read_bytes(), sig.read_bytes(), info["version"])
     package = directory / manifest["filename"]
-    download(assets[manifest["filename"]], package, manifest["size"])
+    if progress:
+        download(assets[manifest["filename"]], package, manifest["size"], progress=progress)
+    else:
+        download(assets[manifest["filename"]], package, manifest["size"])
     return unpack(package, manifest, directory / "staged")

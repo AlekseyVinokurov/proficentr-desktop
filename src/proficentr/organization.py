@@ -119,6 +119,8 @@ class TrainingCenterRepository:
 
     def save(self, center: TrainingCenter, *, logo_source: Path | None = None,
              remove_logo: bool = False) -> TrainingCenter:
+        from proficentr.access import require_admin
+        require_admin(self.connection)
         center = validate_center(center)
         if self.connection.in_transaction:
             raise RuntimeError("Завершите текущую операцию с базой перед сохранением.")

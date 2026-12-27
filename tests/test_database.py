@@ -15,7 +15,7 @@ def test_create_reopen_and_close(tmp_path):
         assert [row[0] for row in first] == list(range(1, len(module.MIGRATIONS) + 1))
         assert database.connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall() == [("schema_migrations",), ("training_center",), ("students",), ("sqlite_sequence",), ("counterparties",), ("programs",), ("training_groups",), ("trainings",), ("document_templates",), ("contracts",), ("contract_trainings",), ("contract_sequences",), ("enrollment_orders",), ("enrollment_order_trainings",), ("enrollment_order_sequences",), ("training_enrollments",), ("attestation_protocols",), ("attestation_results",), ("attestation_sequences",), ("completion_orders",), ("completion_order_trainings",), ("completion_sequences",), ("training_completions",), ("issued_documents",), ("issued_sequences",), ("document_transfers",), ("transfer_evidence",), ("frdo_templates",), ("frdo_training_details",), ("frdo_change_history",), ("frdo_packages",), ("frdo_package_documents",), ("admission_rules",), ("admission_rule_history",), ("admission_context_events",), ("admission_documents",), ("admission_document_events",), ("admission_checks",), ("admission_enrollment_checks",), ("regulatory_documents",), ("regulatory_versions",), ("regulatory_status_events",), ("regulatory_links",), ("working_template_events",), ("template_supplements",), ("working_template_generations",)]
+        ).fetchall() == [("schema_migrations",), ("training_center",), ("students",), ("sqlite_sequence",), ("counterparties",), ("programs",), ("training_groups",), ("trainings",), ("document_templates",), ("contracts",), ("contract_trainings",), ("contract_sequences",), ("enrollment_orders",), ("enrollment_order_trainings",), ("enrollment_order_sequences",), ("training_enrollments",), ("attestation_protocols",), ("attestation_results",), ("attestation_sequences",), ("completion_orders",), ("completion_order_trainings",), ("completion_sequences",), ("training_completions",), ("issued_documents",), ("issued_sequences",), ("document_transfers",), ("transfer_evidence",), ("frdo_templates",), ("frdo_training_details",), ("frdo_change_history",), ("frdo_packages",), ("frdo_package_documents",), ("admission_rules",), ("admission_rule_history",), ("admission_context_events",), ("admission_documents",), ("admission_document_events",), ("admission_checks",), ("admission_enrollment_checks",), ("regulatory_documents",), ("regulatory_versions",), ("regulatory_status_events",), ("regulatory_links",), ("working_template_events",), ("template_supplements",), ("working_template_generations",), ("dpo_education_confirmations",), ("issued_document_supplements",), ("frdo_submission_events",), ("storage_identity",), ("accounts",), ("audit_events",), ("backup_policy",), ("update_permits",), ("program_revisions",), ("program_files",)]
     with pytest.raises(sqlite3.ProgrammingError):
         database.connection.execute("SELECT 1")
     with Database(path) as reopened:
@@ -85,3 +85,18 @@ def test_failed_trial_does_not_migrate_working_database(tmp_path,monkeypatch):
         Database(path)
     assert path.read_bytes()==before
     assert len(list((tmp_path/'migration-backups').glob('*.sqlite3')))==1
+
+
+@pytest.mark.parametrize("version", range(1, len(module.MIGRATIONS)))
+def test_supported_upgrade_chain(version, tmp_path, monkeypatch):
+    path = tmp_path / "Предыдущая версия.sqlite3"
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MIGRATIONS", module.MIGRATIONS[:version])
+        with Database(path):
+            pass
+    with Database(path, create=False) as db:
+        assert db.connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [
+            (i,) for i in range(1, len(module.MIGRATIONS) + 1)]
+        assert db.connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    with sqlite3.connect(next((tmp_path / "migration-backups").glob("*.sqlite3"))) as previous:
+        assert previous.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (version,)

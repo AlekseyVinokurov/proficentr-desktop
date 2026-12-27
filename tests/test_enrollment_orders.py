@@ -55,7 +55,7 @@ def test_register_separate_from_signing(orders,kind,count):
     r=orders
     order=draft(r,ids=[t.id for t in r.members[:count]],kind=kind,group_id=r.group.id if kind=='group' else None)
     preview,review=r.repo.preview(order.id)
-    assert 'ПРОЕКТ ПРИКАЗА' in Document(preview).paragraphs[0].text
+    assert 'ПРОЕКТ' not in '\n'.join(p.text for p in Document(preview).paragraphs)
     assert r.repo.load(order.id).number is None
     assert r.db.connection.execute('SELECT * FROM enrollment_order_sequences').fetchall()==[]
     saved=r.repo.register(order.id,review.signature)

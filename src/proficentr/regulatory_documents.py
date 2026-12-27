@@ -20,7 +20,8 @@ CATEGORIES = {
     'orders': 'Приказы по организационной деятельности', 'privacy': 'Документы по персональным данным',
     'other': 'Прочие документы',
 }
-STATUSES = {'draft': 'Проект', 'active': 'Действующий', 'archived': 'Архивный'}
+READINESS = {'working': 'В работе', 'final': 'Подготовлена'}
+STATUSES = {'draft': 'Не введён в действие', 'active': 'Действующий', 'archived': 'Архивный'}
 
 
 class RegulatoryError(ValueError):
@@ -44,6 +45,7 @@ class RegulatoryVersion:
     pdf_sha256: str = ''
     docx_path: str = ''
     docx_sha256: str = ''
+    readiness: str = 'working'
     created_at: str = ''
     status: str = 'draft'
 
@@ -61,6 +63,9 @@ class RegulatoryRepository:
         connection.create_function('regulatory_fold', 1, str.casefold, deterministic=True)
 
     def require_access(self, permission):
+        if permission == "write":
+            from proficentr.access import require_admin
+            require_admin(self.connection)
         if self.access_check is not None:
             self.access_check('regulatory.' + permission)
 
@@ -120,7 +125,7 @@ class RegulatoryRepository:
         return result
 
     def _validate(self, version, status, has_pdf, links):
-        if version.category not in CATEGORIES or status not in STATUSES:
+        if version.category not in CATEGORIES or status not in STATUSES or version.readiness not in READINESS:
             raise RegulatoryError('Выберите категорию и статус документа.')
         if any(not isinstance(getattr(version, k), str) or len(getattr(version, k)) > 10000 for k in TEXT_FIELDS):
             raise RegulatoryError('Реквизиты документа должны быть текстом длиной до 10000 символов.')
@@ -129,6 +134,8 @@ class RegulatoryRepository:
             raise RegulatoryError('Укажите наименование документа.')
         for field in ('document_date', 'effective_date'):
             if getattr(version, field): iso_date(getattr(version, field), 'Дата документа / вступления в силу')
+        if status == 'active' and version.readiness != 'final':
+            raise RegulatoryError('Сначала завершите подготовку редакции.')
         if status == 'active' and not has_pdf:
             raise RegulatoryError('Для действующего документа нужен основной файл PDF.')
         if status == 'active':
@@ -150,7 +157,8 @@ class RegulatoryRepository:
         _require_local(path)
         return path
 
-    def _import_bytes(self, source, kind):
+    @staticmethod
+    def import_bytes(source, kind):
         path = Path(source).absolute(); _require_local(path)
         if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file() or path.suffix.lower() != '.' + kind:
             raise RegulatoryError('Выберите обычный локальный файл PDF или DOCX соответствующего типа.')
@@ -173,7 +181,7 @@ class RegulatoryRepository:
         self.require_access('read')
         if version.id is not None:
             raise RegulatoryError('Сохранённая редакция неизменяема. Добавьте новую редакцию.')
-        prepared = {k: self._import_bytes(s, k) for k, s in (('pdf', pdf), ('docx', docx)) if s is not None}
+        prepared = {k: self.import_bytes(s, k) for k, s in (('pdf', pdf), ('docx', docx)) if s is not None}
         version = self._validate(version, version.status, 'pdf' in prepared, links)
         owned = []
         try:
@@ -213,6 +221,25 @@ class RegulatoryRepository:
             raise
         return self.load(key)
 
+    def approval_revision(self, version_id, *, pdf, number, document_date, effective_date, approval_basis,
+                          activate=False):
+        """Attach approval evidence as a new revision while retaining the managed DOCX."""
+        self.require_access('write')
+        previous = self.load(version_id)
+        if pdf is None:
+            raise RegulatoryError('Приложите подписанную копию PDF.')
+        if not document_date.strip() or not approval_basis.strip():
+            raise RegulatoryError('Укажите дату документа и основание утверждения.')
+        # Validate the archived source before carrying it into the new immutable revision.
+        docx = None
+        if previous.docx_path:
+            self.read_file(version_id, 'docx')
+            docx = self._path(previous.docx_path)
+        return self.add(replace(previous, id=None, edition='', number=number, document_date=document_date,
+            effective_date=effective_date, approval_basis=approval_basis, readiness='final',
+            status='active' if activate else 'draft'), pdf=pdf, docx=docx,
+            previous_id=version_id, links=[v.id for v in self.links(version_id)])
+
     def _status(self, version_id, status, note):
         version = self.connection.execute('SELECT document_id FROM regulatory_versions WHERE id=?', (version_id,)).fetchone()
         if status == 'active':
@@ -250,7 +277,7 @@ class RegulatoryRepository:
         self.storage.require_available(); path = self._path(relative)
         if not path.is_file():
             raise RegulatoryError('Архивный файл недоступен. Восстановите исходные байты из резервной копии.')
-        data = self._import_bytes(path, kind)
+        data = self.import_bytes(path, kind)
         if sha256(data).hexdigest() != getattr(version, kind + '_sha256'):
             raise RegulatoryError('SHA-256 файла не совпадает с реестром. Восстановите исходные байты из резервной копии.')
         return data

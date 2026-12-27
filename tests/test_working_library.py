@@ -164,9 +164,12 @@ def test_existing_contract_pipeline_uses_standard_and_scoped_facts(records):
     for field in SCHEMA['center']:
         r.db.connection.execute(f"UPDATE training_center SET {field}=? WHERE id=1",('2020-01-01' if field.endswith('date') else 'Вымышленные реквизиты',))
     r.db.connection.commit()
-    d=draft(r);review=r.repo.prepare(d.id)
-    missing={v.split('.')[1]:'Вымышленное подтверждение' for v in item['required_variables'] if v.startswith('work.') and not review.context['work'].get(v.split('.')[1])}
-    library.save_supplement(review.context,{'work':missing})
+    d=draft(r)
+    with pytest.raises(DocxError,match='обязательные поля'):
+        r.repo.prepare(d.id)
+    context=library.context('contract',d.id)
+    missing={v.split('.')[1]:'Вымышленное подтверждение' for v in item['required_variables'] if v.startswith('work.') and not context['work'].get(v.split('.')[1])}
+    library.save_supplement(context,{'work':missing})
     # The regular repository must see the saved facts and preserve them in its snapshot.
     ready=r.repo.prepare(d.id)
     assert all(ready.context['work'][k]==v for k,v in missing.items())
@@ -210,7 +213,7 @@ def test_upgrade_from_n02_keeps_user_template_and_active_choice(tmp_path,monkeyp
     migrations=module.MIGRATIONS
     source=tmp_path/'custom.docx';doc=Document();doc.add_paragraph('Собственный {{ center.full_name }}');doc.save(source)
     with monkeypatch.context() as patch:
-        patch.setattr(module,'MIGRATIONS',migrations[:-1])
+        patch.setattr(module,'MIGRATIONS',migrations[:17])
         # Версия N02 ещё не записывала события библиотеки T06.
         patch.setattr(TemplateRepository,'_record_library_selection',lambda *args,**kwargs:None)
         storage=prepare_storage(tmp_path/'old')

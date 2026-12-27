@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import runpy
+import secrets
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import tempfile
 import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from proficentr import settings, updates
+from proficentr import settings, updates, updater
 from proficentr.database import Database, MIGRATIONS
 from proficentr.storage import Storage
 from proficentr.counterparties import Counterparty
@@ -48,6 +49,70 @@ def wait_file(path, process, seconds=120):
     raise TimeoutError('Frozen update did not finish')
 
 
+def fixture_helper(root, public_key):
+    """The production helper must never accept a test key or a same-version archive."""
+    entry = root / "fixture_helper.py"
+    source = Path("run_updater.py").read_text(encoding="utf-8")
+    faults = Path("scripts/windows_update_faults.py").read_text(encoding="utf-8")
+    entry.write_text(f"from proficentr import updates\nupdates.PUBLIC_KEY = {public_key!r}\n"
+                     "updates.VERSION = '0.1.0'\n" + faults + "\n" + source, encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "PyInstaller", "--onefile", "--windowed",
+                    "--paths", "src", "--distpath", str(root), "--workpath", str(root / "build"),
+                    "--specpath", str(root), str(entry)], check=True)
+    return root / "fixture_helper.exe"
+
+
+def check_failures(root, helper, work, name, install, storage, password, pid, target, file_id, expected):
+    import sqlite3
+    for scenario in ("signature", "checksum", "interrupt", "startup"):
+        test = root / (".proficentr-update-" + scenario)
+        test.mkdir()
+        for item in ("manifest.json", "manifest.sig", name):
+            shutil.copyfile(work / item, test / item)
+        with Database(storage.database_path) as db:
+            db.access.login("Synthetic", password)
+            path = updater.authorize(db.access, test, install, storage.database_path, pid, target)
+        if scenario in ("signature", "checksum"):
+            with (test / ("manifest.sig" if scenario == "signature" else name)).open("r+b") as stream:
+                first = stream.read(1)[0]
+                stream.seek(0)
+                stream.write(bytes([first ^ 1]))
+        result = subprocess.run([str(helper), str(path)], timeout=180)
+        assert result.returncode == 1 and (test / "result.txt").exists(), scenario
+        assert (install / "old-marker").exists() and (install / "Proficentr.exe").exists()
+        if scenario in ("signature", "checksum"):
+            assert not (test / "verified").exists()
+        elif scenario == "interrupt":
+            assert (test / "interrupted").exists()
+        else:
+            assert (test / "started").exists()
+        with Database(storage.database_path) as db:
+            db.access.login("Synthetic", password)
+            assert not db.connection.execute("SELECT 1 FROM sqlite_master WHERE name='failed_migration'").fetchone()
+            assert ProgramRepository(db.connection).read_file(file_id) == expected
+        shutil.rmtree(test)
+
+
+def check_upgrade(root, bundle):
+    import sqlite3
+    from proficentr import database
+    legacy = Storage(root / "Прежняя база")
+    legacy.initialize()
+    try:
+        database.MIGRATIONS = MIGRATIONS[:21]
+        with Database(legacy.database_path) as db:
+            program = ProgramRepository(db.connection).save(Program(
+                full_name="Synthetic migration", direction="dpo", kind="dpo_upskilling", hours=16))
+    finally:
+        database.MIGRATIONS = MIGRATIONS
+    env = dict(os.environ, PROFICENTR_DATA_DIR=str(legacy.root))
+    subprocess.run([str(bundle / "Proficentr.exe"), "--smoke-test"], env=env, check=True, timeout=90)
+    with sqlite3.connect(legacy.database_path) as db:
+        assert db.execute("SELECT max(version) FROM schema_migrations").fetchone() == (len(MIGRATIONS),)
+        assert db.execute("SELECT state FROM program_revisions WHERE id=?", (program.id,)).fetchone() == ("review",)
+    assert list(legacy.database_path.parent.glob("migration-backups/*.sqlite3"))
+
+
 def main():
     bundle=Path('dist/Proficentr').resolve()
     archive=next(Path('dist').glob('Proficentr-*-Windows.zip')).resolve()
@@ -55,6 +120,7 @@ def main():
         root=Path(folder)
         os.environ['LOCALAPPDATA']=str(root/'config')
         os.environ['PROFICENTR_DATA_DIR']=str(root/'user-data')
+        check_upgrade(root, bundle)
         storage=Storage(root/'user-data');storage.initialize()
         with Database(storage.database_path) as db:
             db.connection.execute("INSERT INTO training_center(id,full_name,ogrn,kpp) VALUES (1,'Synthetic CI center','1000000000000','000000001')")
@@ -64,7 +130,7 @@ def main():
             counterparty = CounterpartyRepository(db.connection).save(Counterparty(full_name='Synthetic CI customer'))
         with Database(storage.database_path) as db:
             programs = ProgramRepository(db.connection)
-            active_program = programs.save(Program(full_name='Synthetic DPO program', direction='dpo', kind='dpo_upskilling', hours=72))
+            active_program = programs.save(Program(full_name='Synthetic DPO program', direction='dpo', kind='dpo_upskilling', hours=72, approval_date='2017-01-01', approval_number='CI'))
             archived_program = programs.save(Program(full_name='Synthetic PO program', direction='po', kind='po_retraining', hours=144, active=False, edition='old'))
         with Database(storage.database_path) as db:
             trainings = TrainingRepository(db.connection)
@@ -205,6 +271,9 @@ def main():
         assert image.save(str(evidence_source), 'PNG')
         with Database(storage.database_path) as db:
             issued = IssuedDocumentRepository(db.connection, storage)
+            issued.requirements.confirm(individual_training.id,education_level='spo',document_date='2019-06-01',
+                reference='Synthetic education diploma',confirmed_on='2020-02-01',responsible='Synthetic responsible')
+            education_history=db.connection.execute('SELECT * FROM dpo_education_confirmations').fetchall()
             issued_template = issued.templates.register(source_template, 'dpo_upskilling_certificate', 'synthetic', 'Synthetic issued certificate')
             issued_document = issued.save(IssuedDocument(training_id=individual_training.id, document_date='2020-03-04', blank_series='TEST', blank_number='0001'))
             issued_document = issued.register(issued_document.id, issued.prepare(issued_document.id).signature)
@@ -217,6 +286,12 @@ def main():
             frdo_exports = FrdoExportRepository(db.connection, storage)
             assert prepared_frdo.ready, prepared_frdo.messages()
             frdo_package = frdo_exports.create(frdo_exports.select([prepared_frdo]))[0]
+            from datetime import date
+            from proficentr.frdo_submission import FrdoSubmissionRepository
+            submissions=FrdoSubmissionRepository(frdo_exports)
+            submissions.record(frdo_package.id,[issued_document.id],state='sent',event_date=date.today().isoformat(),reference='Synthetic transmission receipt',responsible='Synthetic responsible')
+            submissions.record(frdo_package.id,[issued_document.id],state='accepted',event_date=date.today().isoformat(),reference='Synthetic operator response',responsible='Synthetic responsible')
+            submission_history=db.connection.execute('SELECT * FROM frdo_submission_events').fetchall()
             frdo_package_bytes = frdo_exports.file(frdo_package.id).read_bytes()
             frdo_history = db.connection.execute('SELECT * FROM frdo_change_history').fetchall()
             issued_bytes = issued.verify_document(issued_document.id).read_bytes()
@@ -235,7 +310,7 @@ def main():
         install=root/'Программа с пробелами';shutil.copytree(bundle,install)
         (install/'old-marker').write_text('previous')
         work=root/'.proficentr-update-test';work.mkdir()
-        # Only this CI process trusts the ephemeral fixture key. Bundled app key is unchanged.
+        # Only isolated CI fixtures trust this ephemeral key. The distribution is unchanged.
         key=Ed25519PrivateKey.generate()
         updates.PUBLIC_KEY=key.public_key().public_bytes_raw().hex()
         target=updates.VERSION
@@ -251,17 +326,29 @@ def main():
             elif destination.name=='manifest.sig':destination.write_bytes(key.sign(raw))
             else:shutil.copyfile(archive,destination)
         updates.download=fixture_download
-        staged=updates.prepare_release(dict(version=target,assets=assets),work)
-        helper=work/'ProficentrUpdater.exe';shutil.copyfile(install/'ProficentrUpdater.exe',helper)
-        # Real frozen old app launches against populated storage; helper waits for its exit.
-        old=subprocess.Popen([str(install/'Proficentr.exe'),'--smoke-test'])
-        plan=dict(pid=old.pid,install=str(install),staged=str(staged),database=str(storage.database_path))
-        plan_path=work/'plan.json';plan_path.write_text(json.dumps(plan))
+        updates.prepare_release(dict(version=target,assets=assets),work)
+        helper = fixture_helper(root, updates.PUBLIC_KEY)
+        # Exercise the populated pre-account fixture, then authorize the signed handoff.
+        old = subprocess.Popen([str(install/'Proficentr.exe'), '--smoke-test'])
+        assert old.wait(timeout=60) == 0
+        password = secrets.token_urlsafe(24)
+        with Database(storage.database_path) as db:
+            db.access.create("Synthetic", password, "admin")
+            catalog = ProgramRepository(db.connection)
+            catalog.approve(active_program.id, "2017-01-01", "CI", "2017-01-01")
+            active_program = catalog.load(active_program.id)
+            draft_program = catalog.duplicate(active_program.id, revision=True)
+            program_file = catalog.attach(draft_program.id, source_template)
+            program_bytes = source_template.read_bytes()
+        check_failures(root, helper, work, name, install, storage, password, old.pid, target,
+                       program_file, program_bytes)
+        with Database(storage.database_path) as db:
+            db.access.login("Synthetic", password)
+            plan_path = updater.authorize(db.access, work, install, storage.database_path, old.pid, target)
         helper_process=subprocess.Popen([str(helper),str(plan_path)])
         new_pid=None
         try:
-            assert old.wait(timeout=30)==0
-            wait_file(work/'ready',helper_process)
+            wait_file(work/'ready',helper_process,seconds=180)
             new_pid=json.loads((work/'ready').read_text())['pid']
             assert helper_process.wait(timeout=30)==0
             assert not (install/'old-marker').exists()
@@ -269,9 +356,11 @@ def main():
             assert settings.config_file().read_bytes()==config_before
             assert (storage.root/'attachments'/'synthetic.txt').read_text()=='preserve me'
             with Database(storage.database_path) as db:
+                db.access.login('Synthetic', password)
                 assert db.connection.execute('SELECT full_name FROM training_center').fetchone()==('Synthetic CI center',)
                 assert db.connection.execute('SELECT surname FROM students').fetchall()==[('Тестов',)]
                 assert CounterpartyRepository(db.connection).load(counterparty.id) == counterparty
+                assert ProgramRepository(db.connection).read_file(program_file) == program_bytes
                 assert ProgramRepository(db.connection).search() == [active_program]
                 assert ProgramRepository(db.connection).load(archived_program.id) == archived_program
                 trainings = TrainingRepository(db.connection)
@@ -297,6 +386,8 @@ def main():
                 preparation = FrdoPreparationRepository(db.connection, storage)
                 current_frdo = preparation.review(issued_document.id)
                 frdo_exports = FrdoExportRepository(db.connection, storage)
+                assert db.connection.execute('SELECT * FROM frdo_submission_events').fetchall()==submission_history
+                assert db.connection.execute('SELECT * FROM dpo_education_confirmations').fetchall()==education_history
                 assert frdo_exports.load(frdo_package.id) == frdo_package
                 assert frdo_exports.file(frdo_package.id).read_bytes() == frdo_package_bytes
                 assert frdo_exports.create(frdo_exports.select([current_frdo])) == [frdo_package]
@@ -374,10 +465,13 @@ def main():
                 assert (package / 'Приказ.docx').is_file()
                 assert len(list(package.glob('*.docx'))) == 2
         finally:
-            if new_pid:subprocess.run(['taskkill','/PID',str(new_pid),'/T','/F'],check=False,capture_output=True)
+            if new_pid:
+                subprocess.run(['taskkill','/PID',str(new_pid),'/T','/F'],check=True,capture_output=True)
+                updater.wait_for_exit(new_pid)
             if helper_process.poll() is None:helper_process.kill();helper_process.wait()
         # Actual frozen probe rejects newer schema, leaving the installed files in place.
         with Database(storage.database_path) as db:
+            db.access.login('Synthetic', password)
             db.connection.execute('INSERT INTO schema_migrations(version) VALUES (?)', (len(MIGRATIONS)+1,));db.connection.commit()
         result=subprocess.run([str(install/'Proficentr.exe'),'--update-probe',str(storage.database_path)],timeout=30)
         assert result.returncode!=0

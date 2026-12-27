@@ -163,8 +163,12 @@ class CounterpartyDialog(QDialog):
     def save(self):
         counterparty = self.values()
         try:
+            from proficentr.ui.security import correction_reason
+            reason = correction_reason(self, self.repository, counterparty.id is not None)
+            if reason is None:
+                return False
             try:
-                saved = self.repository.save(counterparty)
+                saved = self.repository.save(counterparty, reason=reason)
             except DuplicateCounterpartyError as error:
                 dialog = DuplicateDialog(error.matches, self)
                 if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -175,7 +179,7 @@ class CounterpartyDialog(QDialog):
                     return False
                 if not dialog.create_separate:
                     return False
-                saved = self.repository.save(counterparty, allow_duplicates=True)
+                saved = self.repository.save(counterparty, allow_duplicates=True, reason=reason)
         except (ValueError, CounterpartyRepositoryError) as error:
             QMessageBox.warning(self, "Карточка не сохранена", str(error))
             return False

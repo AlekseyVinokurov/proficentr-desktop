@@ -77,7 +77,7 @@ def test_dpo_individual_group_subset_states_and_docx(completions,kind,count):
     p=draft(r,ids,kind=kind,group_id=r.group.id if kind=='group' else None)
     assert all(r.trainings.load(key).state=='enrolled' for key in ids)
     path,review=r.repo.preview(p.id)
-    assert 'ПРОЕКТ ПРИКАЗА О ЗАВЕРШЕНИИ' in Document(path).paragraphs[0].text
+    assert 'ПРОЕКТ' not in '\n'.join(p.text for p in Document(path).paragraphs)
     assert not r.db.connection.execute('SELECT * FROM completion_sequences').fetchall()
     p=r.repo.register(p.id,review.signature)
     assert p.state=='registered' and p.number=='О-2020-0001' and p.registered_at
@@ -238,7 +238,7 @@ def test_po_qualification_snapshot_and_individual_training(completions):
     from admission_fixtures import ready_for_admission
     ready_for_admission(r.db.connection,r.storage,r.orders.training_ids(o.id))
     r.orders.confirm_signing(o.id,signed_date='2021-01-02',confirmed_by='Тест',grounds_checked=True,education_checked=True)
-    p=r.protocols.save(AttestationProtocol(protocol_date='2021-02-01',attestation_date='2021-02-01',direction='po'),[AttestationResult(t.id,'passed','зачёт','Вымышленная квалификация','3 разряд')])
+    p=r.protocols.save(AttestationProtocol(protocol_date='2021-02-01',attestation_date='2021-02-01',direction='po'),[AttestationResult(t.id,'passed','зачёт','Вымышленная квалификация','3 разряд',theory_result='Теория: зачёт',practical_result='Практика: зачёт')])
     p=r.protocols.register(p.id,r.protocols.prepare(p.id).signature)
     r.protocols.confirm_signing(p.id,signed_date='2021-02-02',confirmed_by='Тест')
     o=sign(r,register(r,draft(r,[t.id],direction='po',dates={t.id:'2021-02-01'},order_date='2021-02-03')))

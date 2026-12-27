@@ -2,14 +2,12 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from io import BytesIO
 import hashlib
 import json
 import re
 import sqlite3
 from uuid import uuid4
 
-from docx import Document
 
 from proficentr.contracts import Contract, ContractError, format_price, number_key, validate_contract
 from proficentr.docx_context import SCHEMA, validate_context, empty_context
@@ -194,13 +192,32 @@ class ContractRepository:
             context['group'] = self._entity('training_groups', tuple(SCHEMA['group']), group_ids.pop())
         context['contract'].update(total_price=format_price(contract.total_cents), payment_terms=contract.payment_terms,
                                    currency='RUB', student_count=len({row['student_id'] for row in trainings}))
-        context['document'].update(number='ПРОЕКТ — НЕ ЗАРЕГИСТРИРОВАН', date=contract.contract_date, is_test=False, is_draft=True)
+        if len(trainings)==1:
+            context['work']['training_price']=format_price(contract.total_cents)
+        context['document'].update(number='________', date=contract.contract_date, is_test=False, is_draft=True)
         return validate_context(self.templates.complete_context(context))
+
+    def individual_sheet_context(self, contract_id, training_id):
+        contract = self.load(contract_id)
+        if contract.state != 'registered':
+            raise ContractError('Индивидуальный лист требует зарегистрированных общих условий договора.')
+        self.verify_document(contract_id)
+        snapshot = json.loads(contract.snapshot)
+        index = next((i for i, row in enumerate(snapshot['training_ids']) if row == training_id), None)
+        if index is None:
+            raise ContractError('Обучение отсутствует в историческом составе договора.')
+        context = json.loads(encoded(snapshot['context']))
+        student = context['students'][index]
+        context['student'] = {key: student.get(key, '') for key in SCHEMA['student']}
+        context['students'] = [student]
+        context['training'].update(start_date=student['start_date'], end_date=student['end_date'])
+        context['work']['training_price'] = student.get('training_price', '')
+        return self.templates.complete_context(context)
 
     def _candidates(self, contract, trainings):
         direction = json.loads(trainings[0]['program_snapshot'])['direction']
         return [version for version in self.templates.list_versions(TEMPLATE_TYPES[contract.customer_type])
-                if version.active and self.templates.supports_contract(version.id,contract,trainings) and (version.variant == direction or version.variant.startswith(direction + '-'))]
+                if version.active and self.templates.supports_contract(version.id,contract,trainings) and self.templates.matches_direction(version, direction)]
 
     def suitable_templates(self, contract, training_ids):
         try:
@@ -222,7 +239,7 @@ class ContractRepository:
             selected = candidates[0]
         if selected is None:
             raise ContractError('Выберите подходящий активный шаблон типа договора с вариантом dpo/po или dpo-…/po-… в «Настройки → Шаблоны документов». При нескольких вариантах нужен явный выбор.')
-        self.templates.source(selected.id)
+        self.templates.require_complete(selected.id, context)
         signature = hashlib.sha256(encoded({'draft': asdict(contract), 'context': context,
                                            'trainings': trainings, 'template': asdict(selected)}).encode()).hexdigest()
         return ContractReview(contract.id, signature, selected.id, context, training_ids, trainings[0]['program_id'])
@@ -239,15 +256,9 @@ class ContractRepository:
             if hashlib.sha256(data).hexdigest() != source.sha256:
                 raise ContractError('Шаблон изменился. Повторите выбор версии.')
             result = render_docx(data, review.context)
-            document = Document(BytesIO(result))
-            stamp = document.add_paragraph('ПРОЕКТ ДОГОВОРА — НЕ ЗАРЕГИСТРИРОВАН. Не подтверждает подписание.')
-            stamp.runs[0].bold = True
-            document.element.body.insert(0, stamp._p)
-            stream = BytesIO(); document.save(stream)
-            result = stream.getvalue()
             validate_package(result)
             folder = self._exports('contract-drafts')
-            path = publish_docx(result, folder / ('DRAFT-unregistered-' + uuid4().hex + '.docx'))
+            path = publish_docx(result, folder / ('preview-' + uuid4().hex + '.docx'))
         return path, review
 
     def _assign_number(self, contract):

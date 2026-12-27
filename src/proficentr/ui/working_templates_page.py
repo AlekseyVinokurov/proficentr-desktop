@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QComboBox,QDialog,QFileDialog,QFormLayout,QHBoxLa
     QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QScrollArea,QTableWidget,QTableWidgetItem,QVBoxLayout,QWidget)
 
 from proficentr.docx_context import empty_context, ROW_WORK_FIELDS
+from proficentr.document_requirements import field_title,ROOT_TITLES
 from proficentr.working_library import CATEGORIES, MODES, catalog
 from proficentr.ui.groups_page import make_table,fill_table,selected_id
 from proficentr.ui.templates_page import open_local_docx
@@ -19,7 +20,7 @@ def report(parent,error):
 
 
 class WorkingDocumentDialog(QDialog):
-    def __init__(self, library, code, parent=None):
+    def __init__(self, library, code, parent=None, *, contract_student: tuple[int, int] | None = None):
         super().__init__(parent);library.access('use');self.library=library;self.code=code;self.item=library.item(code);self.path=None
         self.setWindowTitle('Подготовить DOCX / дополнительные сведения');self.resize(800,750)
         outer=QVBoxLayout(self)
@@ -27,21 +28,28 @@ class WorkingDocumentDialog(QDialog):
         hint.setWordWrap(True);outer.addWidget(hint)
         self.record=QComboBox();self.record.addItem('Реквизиты для отдельного проекта',None)
         self.sources=[('training','trainings','Обучение'),('contract','contracts','Договор'),('enrollment','enrollment_orders','Зачисление'),('protocol','attestation_protocols','Протокол'),('completion','completion_orders','Завершение'),('issued','issued_documents','Выпускной документ')]
-        for kind,table,label in self.sources:
-            for key, in library.connection.execute(f'SELECT id FROM {table} ORDER BY id DESC LIMIT 100'):  # nosec B608 # Fixed internal table names.
-                self.record.addItem(label+' № '+str(key),(kind,key))
+        if contract_student is not None:
+            if self.item.get("workflow") != "corporate_individual_sheet":
+                raise ValueError("Выберите форму индивидуального листа.")
+            self.record.clear()
+            self.record.addItem(f"Индивидуальный лист · договор ID {contract_student[0]} · обучение ID {contract_student[1]}",
+                                ("contract_student", contract_student))
+            self.record.setEnabled(False)
+            self.resize(800, min(680, self.screen().availableGeometry().height() - 45))
+        else:
+            self._populate_sources(library)
         outer.addWidget(self.record)
         scroll=QScrollArea();scroll.setWidgetResizable(True);body=QWidget();self.form=QFormLayout(body);scroll.setWidget(body);outer.addWidget(scroll)
         self.edits={};self.lists={};self.list_fields={};self.add_buttons={}
         for variable in self.item['variables']:
             root,field=variable.split('.')
             if root in ('students','modules','commission','documents'):continue
-            edit=QLineEdit();self.form.addRow(variable+(' *' if variable in self.item['required_variables'] else ''),edit);self.edits[variable]=edit
+            edit=QLineEdit();self.form.addRow(field_title(variable)+(' *' if variable in self.item['required_variables'] else ''),edit);self.edits[variable]=edit
         for root in ('students','modules','commission','documents'):
             if any(v.startswith(root+'.') for v in self.item['variables']):
                 fields=list(dict.fromkeys(v.split('.')[1] for v in self.item['variables'] if v.startswith(root+'.')))
-                table=QTableWidget(0,len(fields));table.setHorizontalHeaderLabels(fields);table.setMinimumHeight(130);table.setMaximumHeight(180)
-                self.form.addRow(root,table);self.lists[root]=table;self.list_fields[root]=fields
+                table=QTableWidget(0,len(fields));table.setHorizontalHeaderLabels([field_title(root+'.'+field).split(': ',1)[1] for field in fields]);table.setMinimumHeight(130);table.setMaximumHeight(180)
+                self.form.addRow(ROOT_TITLES[root],table);self.lists[root]=table;self.list_fields[root]=fields
                 add=QPushButton('Добавить строку');add.clicked.connect(lambda checked=False,r=root:self.add_row(r));self.form.addRow('',add);self.add_buttons[root]=add
         row=QHBoxLayout();save=QPushButton('Сохранить дополнительные сведения');save.clicked.connect(self.save_supplement)
         generate=QPushButton('Подготовить неподписанный DOCX');generate.clicked.connect(self.generate)
@@ -50,6 +58,16 @@ class WorkingDocumentDialog(QDialog):
         for b in (save,generate,close):row.addWidget(b)
         outer.addLayout(row);self.record.currentIndexChanged.connect(self.load_context);self.load_context()
 
+    def _populate_sources(self, library):
+        for kind,table,label in self.sources:
+            for key, in library.connection.execute(f'SELECT id FROM {table} ORDER BY id DESC LIMIT 100'):  # nosec B608 # Fixed internal table names.
+                self.record.addItem(label+' № '+str(key),(kind,key))
+        if self.item.get('workflow') == 'corporate_individual_sheet':
+            for contract_id, training_id in library.connection.execute(
+                    "SELECT c.id,ct.training_id FROM contracts c JOIN contract_trainings ct ON ct.contract_id=c.id WHERE c.state='registered' ORDER BY c.id DESC"):
+                self.record.addItem('Индивидуальный лист: договор № ' + str(contract_id) + ', обучение № ' + str(training_id),
+                                    ('contract_student', (contract_id, training_id)))
+
     def load_context(self):
         self.original=None;self.generate_button.setEnabled(False);self.save_button.setEnabled(False)
         try:
@@ -57,6 +75,7 @@ class WorkingDocumentDialog(QDialog):
             context=self.library.templates.complete_context(self.original)
             for variable,edit in self.edits.items():
                 root,field=variable.split('.');edit.setText(str(context.get(root,{}).get(field,'')))
+                edit.setReadOnly(bool(selected and root!='work' and not (selected[0]=='training' and root=='document')))
             for root,table in self.lists.items():
                 rows=context.get(root,[]);table.setRowCount(0)
                 for values in rows:self.add_row(root,values)
@@ -68,7 +87,7 @@ class WorkingDocumentDialog(QDialog):
         table=self.lists[root];index=table.rowCount();table.insertRow(index);values=values or {}
         for column,field in enumerate(self.list_fields[root]):
             item=QTableWidgetItem(str(values.get(field,'')))
-            if root=='students' and self.record.currentData() and field not in ROW_WORK_FIELDS:item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            if root=='students' and self.record.currentData() and (field not in ROW_WORK_FIELDS or field in ('theory_result','practical_result') and values.get('assessment_components_recorded') is True):item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(index,column,item)
 
     def values(self):
@@ -126,11 +145,11 @@ class WorkingTemplatesPage(QWidget):
         try:
             rows=[]
             if self.library:
-                for item in catalog():
+                for item in catalog(self.library.connection):
                     if self.category.currentData() not in (None,item['category']):continue
                     current=self.library.current(item['code'])
                     rows.append((item['code'],item['name'],CATEGORIES[item['category']],item['scenario'],
-                        'Пользовательский' if current and current['origin']=='custom' else 'Стандартный' if current else 'Стандартный — не подключён',MODES[current['mode']] if current else MODES['none']))
+                        'Пользовательский' if current and current['origin']=='custom' else 'Стандартный' if current else 'Стандартный — не подключён','Исходное оформление' if item['code'].startswith('n03_') else MODES[current['mode']] if current else MODES['none']))
             fill_table(self.table,rows)
         except ERRORS as error:report(self,error)
         self.selection_changed()
@@ -140,6 +159,9 @@ class WorkingTemplatesPage(QWidget):
         item=self.library.item(code) if code else None
         issued=bool(item and item['document_type'] in ('dpo_upskilling_certificate','dpo_retraining_diploma','po_profession_certificate'))
         for key,button in self.buttons.items():
+            if code and code.startswith('n03_') and key in ('standard','background','none','preprinted'):
+                button.setEnabled(False);button.setToolTip('Исходное оформление N03 сохраняется. Для возврата выберите сохранённую версию в реестре шаблонов.');continue
+            button.setToolTip('')
             button.setEnabled(bool(code and (manage if key in ('standard','custom','background','none','preprinted') else True) and (issued if key in ('background','none','preprinted') else True)))
 
     def card(self,*_):

@@ -3,12 +3,15 @@
 from datetime import date
 import sqlite3
 
-from PySide6.QtCore import Qt, QItemSelectionModel
+from PySide6.QtCore import Qt, QItemSelectionModel, QSignalBlocker, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 
 from proficentr.frdo_export import FrdoExportRepository, PreviousExportError
+from proficentr.frdo_submission import (FrdoSubmissionRepository, SUBMISSION_STATES,
+                                         current_export, document_history, export_label)
 from proficentr.frdo_validation import FIELDS
+from proficentr.issued_documents import IssuedDocument
 from proficentr.ui.groups_page import make_table, fill_table, selected_id
 from proficentr.ui.student_dialog import StudentDialog
 from proficentr.student_repository import StudentRepositoryError
@@ -46,7 +49,7 @@ class FrdoRecordDialog(QDialog):
         self.document = document
         structure = repository.templates.structure(document.direction)
         self.setWindowTitle('Сведения для ФРДО')
-        self.resize(850, 680)
+        self.resize(850, min(680, self.screen().availableGeometry().height() - 45))
         layout = QVBoxLayout(self)
         title = QLabel(f'{document.full_name}\n{document.program_name}\nДокумент {document.number} от {document.document_date}')
         title.setTextFormat(Qt.TextFormat.PlainText)
@@ -120,10 +123,16 @@ class FrdoRecordDialog(QDialog):
         note.setTextFormat(Qt.TextFormat.PlainText)
         note.setWordWrap(True)
         form.addRow(note)
-        if program.direction == document.direction:
+        if repository.programs.managed and (
+                not repository.programs.admin or repository.programs.status(program) not in ("Черновик", "На проверке")):
+            tabs.setTabVisible(tabs.count() - 1, False)
+        elif program.direction == document.direction:
             for name, caption, column in ([('dpo_area', 'Область профессиональной деятельности', 'L'), ('dpo_group', 'Укрупнённая группа', 'M')]
                                           if document.direction == 'dpo' else [('po_profession', 'Профессия рабочего / должность служащего', 'L')]):
                 add(form, self.program, name, caption, getattr(program, name), column)
+        personal_columns = {f[name] for name in ("birth", "snils", "sex", "citizenship")}
+        if self.review.issues and self.review.issues[0].column not in personal_columns:
+            tabs.setCurrentIndex(1)
         self.errors = QPlainTextEdit('\n'.join(self.review.messages()) or 'Все необходимые сведения проходят локальную проверку.')
         self.errors.setReadOnly(True)
         self.errors.setMaximumHeight(150)
@@ -158,7 +167,11 @@ class FrdoRecordDialog(QDialog):
             for current, original in zip(self._values(), self._initial)
         ]
         try:
-            self.review = self.repository.save_details(self.document_id, personal=personal, training=training,
+            from proficentr.ui.security import correction_reason
+            reason = correction_reason(self, self.repository, bool(personal or training or program))
+            if reason is None:
+                return False
+            self.review = self.repository.save_details(self.document_id, personal=personal, training=training, reason=reason,
                                                        program=program, expected_signature=self.review.signature)
         except ERRORS as error:
             QMessageBox.warning(self, 'Сведения не сохранены', str(error))
@@ -178,13 +191,16 @@ class FrdoRecordDialog(QDialog):
 
 
 class FrdoPreparationPage(QWidget):
+    templates_requested = Signal()
+
     def __init__(self, repository):
         super().__init__()
         self.repository = repository
         self.records = {}
+        self.histories = {}
         self.exports = FrdoExportRepository(repository.connection, repository.storage) if repository else None
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel('Подготовка ФРДО'))
+        layout.setSpacing(4)
         filters = QHBoxLayout()
         self.kind = QComboBox()
         self.kind.addItem('ДПО', 'dpo')
@@ -206,22 +222,32 @@ class FrdoPreparationPage(QWidget):
         self.check_button.setEnabled(repository is not None)
         self.check_button.clicked.connect(self.refresh)
         filters.addWidget(self.check_button)
+        self.templates_button = QPushButton("Подключить шаблон")
+        self.templates_button.clicked.connect(self.templates_requested.emit)
+        self.templates_button.hide()
+        filters.addWidget(self.templates_button)
         layout.addLayout(filters)
         self.state = QLabel('Выберите категорию и период выдачи, проверьте и выделите документы для XLSX.')
         self.state.setWordWrap(True)
         self.state.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.state)
-        self.table = make_table(['ID', 'Слушатель', 'Документ', 'Дата выдачи', 'Программа', 'Готовность'])
+        self.table = make_table(['Слушатель', 'Документ', 'Дата выдачи', 'Программа', 'Подготовка', 'Пакет ФРДО'])
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setMinimumHeight(90)
         layout.addWidget(self.table)
         self.errors = QPlainTextEdit()
         self.errors.setReadOnly(True)
-        self.errors.setMaximumHeight(180)
+        self.errors.setMaximumHeight(140)
         layout.addWidget(self.errors)
         self.edit_button = QPushButton('Открыть сведения и исправить')
         self.edit_button.setEnabled(False)
         self.edit_button.clicked.connect(self.open_record)
-        layout.addWidget(self.edit_button)
+        tools = QHBoxLayout()
+        tools.addWidget(self.edit_button)
+        self.next_button = QPushButton("Следующая проблема")
+        self.next_button.clicked.connect(self.next_problem)
+        tools.addWidget(self.next_button)
+        layout.addLayout(tools)
         actions = QHBoxLayout()
         self.select_ready_button = QPushButton('Выбрать готовые')
         self.select_ready_button.clicked.connect(self.select_ready)
@@ -231,7 +257,7 @@ class FrdoPreparationPage(QWidget):
         self.export_button.clicked.connect(self.export_selected)
         actions.addWidget(self.export_button)
         layout.addLayout(actions)
-        layout.addWidget(QLabel('Сформированные XLSX (подготовлены, приём реестром не подтверждён)'))
+        layout.addWidget(QLabel('Пакеты XLSX и учёт результатов передачи в ФИС ФРДО'))
         self.packages_table = make_table(['Пакет', 'Категория', 'Год', 'Документов', 'Создан UTC', 'Файл / состояние'])
         self.packages_table.setMaximumHeight(180)
         layout.addWidget(self.packages_table)
@@ -246,16 +272,35 @@ class FrdoPreparationPage(QWidget):
         self.restore_button.clicked.connect(self.restore_package)
         package_actions.addWidget(self.copy_button)
         package_actions.addWidget(self.restore_button)
+        self.submission_button=QPushButton('Учесть передачу / ответ ФРДО');self.submission_button.clicked.connect(self.record_submission)
+        package_actions.addWidget(self.submission_button)
         layout.addLayout(package_actions)
+        self.next_button.setEnabled(False)
         self.table.itemSelectionChanged.connect(self.show_errors)
         self.table.itemDoubleClicked.connect(lambda _: self.open_record())
         self.kind.currentIndexChanged.connect(self.invalidate)
         self.start.dateChanged.connect(self.invalidate)
         self.end.dateChanged.connect(self.invalidate)
 
+    def set_document_filters(self, document: IssuedDocument) -> None:
+        day = date.fromisoformat(document.document_date)
+        self.kind.setCurrentIndex(self.kind.findData(document.direction))
+        self.start.setDate(day)
+        self.end.setDate(day)
+
+    def select_document(self, document_id: int) -> None:
+        for row in range(self.table.rowCount()):
+            if self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) == document_id:
+                self.table.selectRow(row)
+                self.table.setFocus()
+                return
+
     def invalidate(self):
-        self.records.clear()
         self.table.setRowCount(0)
+        self.records.clear()
+        self.histories.clear()
+        self.next_button.setEnabled(False)
+        self.templates_button.hide()
         self.errors.clear()
         self.edit_button.setEnabled(False)
         self.export_button.setEnabled(False)
@@ -267,38 +312,106 @@ class FrdoPreparationPage(QWidget):
         if self.repository is None:
             return
         try:
-            rows = self.repository.search(self.kind.currentData(), self.start.date().toString('yyyy-MM-dd'), self.end.date().toString('yyyy-MM-dd'))
+            kind = self.kind.currentData()
+            if not self.repository.templates.active(kind):
+                self.templates_button.show()
+            rows = self.repository.search(kind, self.start.date().toString('yyyy-MM-dd'), self.end.date().toString('yyyy-MM-dd'))
+            self.histories = {r.document_id: document_history(self.repository.connection, r.document_id) for r in rows}
         except ERRORS as error:
             self.state.setText(str(error))
             return
         self.records = {row.document_id: row for row in rows}
-        fill_table(self.table, [(r.document_id, r.full_name, r.number, r.document_date, r.program_name, r.status) for r in rows])
+        fill_table(self.table, [(r.document_id, r.full_name, r.number, r.document_date, r.program_name,
+                                "Проверить центр" if r.issuer_problem else r.status,
+                                export_label(self.histories[r.document_id])) for r in rows])
         ready = sum(r.ready for r in rows)
-        self.state.setText(f'Документов: {len(rows)}. Готово: {ready}. Требует исправления: {len(rows)-ready}. '
-                           'Это результат локальной проверки; приём ФИС ФРДО не подтверждён.')
+        self.next_button.setEnabled(any(self._needs_attention(row) for row in rows))
+        self.state.setText(f"Документов: {len(rows)}. Готово: {ready} (поля). Требует исправления: {len(rows)-ready}. "
+                           f"Доступно для XLSX: {sum(self._eligible(row) for row in rows)}.")
         self.show_errors()
 
+    def _eligible(self, record):
+        entry = current_export(self.histories[record.document_id])
+        if not record.ready or record.issuer_problem:
+            return False
+        if not entry:
+            return True
+        return entry.state == "prepared" or (entry.state == "rejected" and record.signature != entry.signature)
+
+    def _needs_attention(self, record):
+        entry = current_export(self.histories[record.document_id])
+        return bool(record.issues or record.issuer_problem or entry and entry.state == "rejected")
+
+    def next_problem(self):
+        count = self.table.rowCount()
+        for offset in range(1, count + 1):
+            row = (self.table.currentRow() + offset) % count
+            key = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            if self._needs_attention(self.records[key]):
+                self.select_document(key)
+                break
+
     def show_errors(self):
-        record = self.records.get(selected_id(self.table))
-        self.edit_button.setEnabled(record is not None)
         selected = self.selected_records()
-        self.errors.setPlainText('\n'.join(message for row in selected for message in row.messages()))
-        self.export_button.setEnabled(bool(selected) and all(r.ready for r in selected))
-        self.export_button.setToolTip('Выделите готовые документы одной категории и года. Ошибки блокируют весь набор.')
+        self.edit_button.setEnabled(len(selected) == 1)
+        messages = []
+        if selected:
+            messages.append(f"Выбрано: {len(selected)} из {len(self.records)}. Вне выбора: {len(self.records)-len(selected)}.")
+        for record in selected:
+            messages.extend(record.messages())
+            if record.issuer_problem:
+                messages.append(f"Документ {record.number}: {record.issuer_problem}")
+            history = self.histories[record.document_id]
+            entry = current_export(history)
+            if entry:
+                messages.append(f"Документ {record.number} · {export_label(history)}. {entry.reference}")
+                if entry.state == "accepted":
+                    messages.append("Запись принята. Для сверки получите исходный файл из журнала.")
+                if entry.state == "sent":
+                    messages.append("Получив ответ, нажмите «Учесть передачу / ответ ФРДО».")
+                if entry.state == "rejected":
+                    messages.append("Исправьте сведения. Для повторного направления без изменений получите файл из журнала.")
+                if len(selected) == 1:
+                    self._select_package(entry.package_id)
+        years = {r.document_date[:4] for r in selected}
+        if len(years) > 1:
+            messages.append("Выберите документы одного года выдачи.")
+        self.errors.setPlainText("\n".join(messages))
+        self.export_button.setEnabled(len(years) == 1 and all(self._eligible(r) for r in selected))
+        self.export_button.setToolTip("Выберите готовые документы одного года. Принятые и направленные записи защищены.")
+
+    def _select_package(self, package_id):
+        for row in range(self.packages_table.rowCount()):
+            if self.packages_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == package_id:
+                self.packages_table.selectRow(row)
+                break
 
     def selected_records(self):
         rows = sorted({i.row() for i in self.table.selectedIndexes()})
         return tuple(self.records[self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)] for row in rows)
 
     def select_ready(self):
-        self.table.clearSelection()
-        for row in range(self.table.rowCount()):
-            key = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-            if self.records[key].ready:
-                for col in range(self.table.columnCount()):
-                    item = self.table.item(row, col)
-                    if item:
-                        item.setSelected(True)
+        with QSignalBlocker(self.table):
+            self.table.clearSelection()
+            for row in range(self.table.rowCount()):
+                key = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                if self._eligible(self.records[key]):
+                    self.table.selectionModel().select(self.table.model().index(row, 0),
+                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        self.show_errors()
+        if not self.selected_records():
+            self.errors.setPlainText(f"Ничего не выбрано. Недоступно для XLSX: {len(self.records)}.")
+
+    def record_submission(self):
+        package_id=selected_id(self.packages_table)
+        if package_id is None:
+            return
+        from proficentr.ui.frdo_submission_dialog import FrdoSubmissionDialog
+        try:
+            if FrdoSubmissionDialog(self.exports, package_id, self).exec():
+                self._refresh_selection()
+        except ERRORS as error:
+            QMessageBox.warning(self, "Журнал ФРДО", str(error))
 
     def refresh_packages(self):
         if self.exports is None:
@@ -310,6 +423,10 @@ class FrdoPreparationPage(QWidget):
                     location = str(self.exports.file(p.id))
                 except ERRORS as error:
                     location = str(error) + '\n' + p.relative_path
+                counts={}
+                for _,state in FrdoSubmissionRepository(self.exports).rows(p.id):
+                    label=SUBMISSION_STATES[state];counts[label]=counts.get(label,0)+1
+                location='; '.join(label+': '+str(count) for label,count in counts.items())+'\n'+location
                 rows.append((p.id, p.number, {'dpo':'ДПО','po':'ПО'}[p.kind], p.issue_year, p.row_count, p.created_at, location))
             fill_table(self.packages_table, rows)
             orphaned = self.exports.unregistered_files()
@@ -328,13 +445,13 @@ class FrdoPreparationPage(QWidget):
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                     return
                 packages = self.exports.create(selection, allow_reexport=True)
-            self.refresh_packages()
-            text = '\n'.join(f'{p.filename} — пакет № {p.number}, документов: {p.row_count}, создан UTC {p.created_at}\n'
-                             f'{self.exports.file(p.id)}' for p in packages)
-            self.state.setText('XLSX подготовлен. Приём ФИС ФРДО не подтверждён.\n' + text)
+            self._refresh_selection()
+            self._select_package(packages[0].id)
+            self.state.setText(f"XLSX в журнале: {len(packages)}. Первый файл: {packages[0].filename}. "
+                               "Выберите пакет и нажмите «Получить файл пакета».")
         except ERRORS as error:
             QMessageBox.warning(self, 'Подготовка ФРДО', str(error))
-            self.refresh_packages()
+            self._refresh_selection()
 
     def copy_package(self):
         key = selected_id(self.packages_table)
@@ -362,7 +479,8 @@ class FrdoPreparationPage(QWidget):
                 QMessageBox.warning(self, 'Восстановление ФРДО', str(error))
 
     def open_record(self):
-        key = selected_id(self.table)
+        selected = self.selected_records()
+        key = selected[0].document_id if len(selected) == 1 else None
         if key is None:
             return
         try:
@@ -371,20 +489,25 @@ class FrdoPreparationPage(QWidget):
         except ERRORS as error:
             QMessageBox.warning(self, 'Подготовка ФРДО', str(error))
         self.refresh()
+        self.select_document(key)
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._refresh_selection()
+
+    def _refresh_selection(self):
         # Recheck current sources on entry, keeping only selections still present in the result.
         selected={record.document_id for record in self.selected_records()}
         package=selected_id(self.packages_table)
         self.refresh()
-        first=True
-        for row in range(self.table.rowCount()):
-            if self.table.item(row,0).data(Qt.ItemDataRole.UserRole) in selected:
-                self.table.selectionModel().select(self.table.model().index(row,0),QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-                if first:
-                    self.table.setCurrentCell(row,0,QItemSelectionModel.SelectionFlag.NoUpdate);first=False
-        for row in range(self.packages_table.rowCount()):
-            if self.packages_table.item(row,0).data(Qt.ItemDataRole.UserRole)==package:
-                self.packages_table.selectRow(row)
+        with QSignalBlocker(self.table):
+            first = True
+            for row in range(self.table.rowCount()):
+                if self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) in selected:
+                    self.table.selectionModel().select(self.table.model().index(row, 0),
+                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                    if first:
+                        self.table.setCurrentCell(row, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+                        first = False
+        self._select_package(package)
         self.show_errors()

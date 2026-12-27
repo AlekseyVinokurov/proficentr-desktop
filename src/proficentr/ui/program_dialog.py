@@ -18,6 +18,9 @@ GROUPS = (
                                 ("grade", "Разряд / категория (если применимо)"), ("edition", "Редакция"))),
     ("Утверждение программы", (("approval_date", "Дата утверждения"), ("approval_number", "Номер утверждения"),
                               ("approval_details", "Другие сведения об утверждении"))),
+    ("Классификаторы для новых обучений", (("dpo_area", "ДПО · область деятельности"),
+                                         ("dpo_group", "ДПО · укрупнённая группа"),
+                                         ("po_profession", "ПО · профессия или должность"))),
     ("Примечание и статус", (("note", "Примечание"),)),
 )
 
@@ -36,7 +39,7 @@ class DuplicateDialog(QDialog):
         layout.addWidget(note)
         self.list = QListWidget()
         for item in matches:
-            status = "Активная" if item.active else "Архивная"
+            status = parent.repository.status(item) if isinstance(parent, ProgramDialog) else ("Активная" if item.active else "Архивная")
             self.list.addItem(f"№ {item.id} · {item.full_name} · {DIRECTIONS[item.direction]} · {KINDS[item.direction][item.kind]} · {item.hours} ч · редакция {item.edition or 'не указана'} · код {item.code or 'не указан'} · {status}")
         self.list.setCurrentRow(0)
         layout.addWidget(self.list)
@@ -69,7 +72,7 @@ class ProgramDialog(QDialog):
         self.saved_program = None
         self.open_program_id = None
         self.setWindowTitle("Карточка программы" if self.original.id else "Добавить программу")
-        self.resize(720, 660)
+        self.resize(720, min(660, self.screen().availableGeometry().height() - 64))
         self.setMinimumSize(420, 350)
         layout = QVBoxLayout(self)
         heading = QLabel(f"Внутренний ID: {self.original.id}" if self.original.id else "Новая программа. * — обязательные поля. Квалификация и разряд заполняются только при применимости.")
@@ -133,6 +136,20 @@ class ProgramDialog(QDialog):
         buttons.addWidget(self.save_button)
         buttons.addWidget(cancel)
         layout.addLayout(buttons)
+        if repository.managed:
+            self.active.hide()
+            form.labelForField(self.active).hide()
+            editable = repository.admin
+            if program and program.id:
+                _, state, start, end, archived = repository.revision(program.id)
+                editable = editable and state != "approved" and not archived
+                from proficentr.issued_documents import KINDS as documents, document_kind
+                heading.setText(f"№ {program.id} · {repository.status(program)} · {start or '—'} — {end or 'без срока'}"
+                                f"\n{documents[document_kind(program.direction, program.kind)]}")
+            body.setEnabled(editable)
+            self.save_button.setVisible(editable)
+            self.save_button.setText("Сохранить сведения" if program else "Сохранить черновик")
+            cancel.setText("Отмена" if editable else "Закрыть")
         self._initial_state = self._state()
 
     def _populate_kinds(self, selected=""):
@@ -160,8 +177,12 @@ class ProgramDialog(QDialog):
     def save(self):
         try:
             program = self.values()
+            from proficentr.ui.security import correction_reason
+            reason = correction_reason(self, self.repository, program.id is not None)
+            if reason is None:
+                return False
             try:
-                saved = self.repository.save(program)
+                saved = self.repository.save(program, reason=reason)
             except DuplicateProgramError as error:
                 dialog = DuplicateDialog(error.matches, self)
                 if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -172,8 +193,8 @@ class ProgramDialog(QDialog):
                     return False
                 if not dialog.create_separate:
                     return False
-                saved = self.repository.save(program, allow_duplicates=True)
-        except (ValueError, ProgramRepositoryError) as error:
+                saved = self.repository.save(program, allow_duplicates=True, reason=reason)
+        except (ValueError, PermissionError, ProgramRepositoryError) as error:
             QMessageBox.warning(self, "Программа не сохранена", str(error))
             return False
         self.saved_program = saved

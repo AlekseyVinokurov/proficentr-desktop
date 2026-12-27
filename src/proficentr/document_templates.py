@@ -24,6 +24,8 @@ DOCUMENT_TYPES = {
     'dpo_upskilling_certificate': 'Удостоверение о повышении квалификации',
     'dpo_retraining_diploma': 'Диплом о профессиональной переподготовке',
     'po_profession_certificate': 'Свидетельство о профессии рабочего, должности служащего',
+    'dpo_retraining_supplement': 'Приложение к диплому о профессиональной переподготовке',
+    'po_profession_supplement': 'Приложение к свидетельству ПО',
     'admission_checklist': 'Перечень документов для приёма',
     'expulsion_order': 'Приказ о досрочном отчислении',
     'study_certificate': 'Справка об обучении',
@@ -60,6 +62,9 @@ class TemplateRepository:
         self.storage = storage
 
     def access(self, permission):
+        if permission == "write":
+            from proficentr.access import require_admin
+            require_admin(self.connection)
         if self.access_check:self.access_check("templates."+permission)
 
     def _require_idle(self):
@@ -104,7 +109,7 @@ class TemplateRepository:
             raise DocxError("SHA-256 шаблона не совпадает с реестром. Исходный файл изменён или повреждён.")
         row = self.connection.execute('SELECT code,origin,catalog_snapshot FROM working_template_events WHERE effective_version_id=? ORDER BY id DESC LIMIT 1', (version_id,)).fetchone()
         required = ()
-        if row and row[1]=='standard':
+        if row and (row[1]=='standard' or row[0].startswith('n03_')):
             required = tuple(json.loads(row[2])['required_variables'])
         return TemplateSource(path, version.sha256, required)
 
@@ -153,16 +158,47 @@ class TemplateRepository:
             code,origin,mode,base,bg,digest,snapshot=previous
         else:
             from proficentr.working_library import catalog
-            item=next((item for item in catalog() if (item['document_type'],item['variant'])==(selected.document_type,selected.variant)),None)
+            item=next((item for item in catalog(self.connection) if (item['document_type'],item['variant'])==(selected.document_type,selected.variant)),None)
             if not item:return
             code=item['code'];origin='custom';mode='none';base=version_id;bg='';digest='';snapshot=json.dumps(item,ensure_ascii=False)
         self.connection.execute('INSERT INTO working_template_events(code,base_version_id,effective_version_id,origin,mode,background_path,background_sha256,catalog_snapshot) VALUES (?,?,?,?,?,?,?,?)',(code,base,version_id,origin,mode,bg,digest,snapshot))
 
     def supports_contract(self, version_id, contract, trainings):
         row=self.connection.execute('SELECT origin FROM working_template_events WHERE effective_version_id=? ORDER BY id DESC LIMIT 1',(version_id,)).fetchone()
-        if row and row[0]=='standard' and self.load(version_id).document_type=='contract_person':
+        if row and (row[0]=='standard' or self.load(version_id).variant.startswith('n03_')) and self.load(version_id).document_type=='contract_person':
             return contract.customer_type=='student' and len(trainings)==1 and all(t['student_id']==contract.student_id for t in trainings)
         return True
+
+    def admission_versions(self, rule, program):
+        variants = (rule.template_variant, rule.template_variant + '-' + program['direction'])
+        return [version for version in self.list_versions(rule.document_type)
+                if version.active and (version.variant in variants or
+                    version.variant.startswith('n03_') and self.matches_direction(version, program['direction']))
+                and self.matches_program_kind(version, program['kind'])]
+
+    def requirements(self, version_id, context):
+        from proficentr.document_requirements import template_requirements
+        return template_requirements(context, self.source(version_id).required_variables)
+
+    def require_complete(self, version_id, context):
+        from proficentr.document_requirements import missing_requirements
+        pending = missing_requirements(self.requirements(version_id, context))
+        if pending:
+            raise DocxError('Заполните обязательные поля шаблона: ' + ', '.join(item.key for item in pending))
+
+    def matches_program_kind(self, version, program_kind):
+        row = self.connection.execute(
+            'SELECT catalog_snapshot FROM working_template_events WHERE effective_version_id=? ORDER BY id DESC LIMIT 1',
+            (version.id,)).fetchone()
+        required = json.loads(row[0]).get('program_kind', '') if row else ''
+        return not required or required == program_kind
+
+    def matches_direction(self, version, direction):
+        if version.variant == direction or version.variant.startswith(direction + '-'):
+            return True
+        return version.variant.startswith('n03_') and self.connection.execute(
+            'SELECT 1 FROM working_template_events WHERE effective_version_id=? AND code=?',
+            (version.id, version.variant)).fetchone() is not None
 
     def complete_context(self, context):
         from proficentr.working_library import complete_context

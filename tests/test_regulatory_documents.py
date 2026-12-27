@@ -36,7 +36,7 @@ def registry(tmp_path):
 
 def active(**kwargs):
     return RegulatoryVersion(title='Вымышленный акт', category='local', document_date='2020-01-02',
-        effective_date='2020-02-01', approval_basis='Вымышленный приказ', status='active', **kwargs)
+        effective_date='2020-02-01', approval_basis='Вымышленный приказ', readiness='final', status='active', **kwargs)
 
 
 def test_import_reopen_and_copies_independent_of_external_sources(registry,tmp_path):
@@ -199,13 +199,14 @@ def test_migration_from_p035_preserves_data_and_makes_backup(tmp_path,monkeypatc
     import proficentr.database as module
     path=tmp_path/'database.sqlite3';migrations=module.MIGRATIONS
     with monkeypatch.context() as patch:
-        patch.setattr(module,'MIGRATIONS',migrations[:-1])
+        patch.setattr(module,'MIGRATIONS',migrations[:16])
         with Database(path) as db:
             db.connection.execute("INSERT INTO training_center(id,full_name) VALUES (1,'Вымышленный центр')");db.connection.commit()
             old_rules=db.connection.execute('SELECT * FROM admission_rules').fetchall()
     with Database(path) as db:
         assert db.connection.execute('SELECT full_name FROM training_center').fetchone()[0]=='Вымышленный центр'
-        assert db.connection.execute('SELECT * FROM admission_rules').fetchall()==old_rules
+        assert db.connection.execute('SELECT * FROM admission_rules WHERE id<=?',(max(row[-1] for row in old_rules),)).fetchall()==old_rules
+        assert {row[0] for row in db.connection.execute('SELECT rule_key FROM admission_rules WHERE id>?',(max(row[-1] for row in old_rules),))}=={'po_initial_eligibility','po_upskilling_profile'}
         assert db.connection.execute('PRAGMA integrity_check').fetchone()==('ok',)
         assert list((tmp_path/'migration-backups').glob('*.sqlite3'))
         assert db.connection.execute('SELECT count(*) FROM regulatory_versions').fetchone()[0]==0

@@ -166,6 +166,8 @@ class FrdoTemplateRepository:
         return inspect_template(self.source(version), kind)
 
     def register(self, source, kind):
+        from proficentr.access import require_admin
+        require_admin(self.connection)
         if self.connection.in_transaction:
             raise FrdoError('Завершите текущую операцию с базой.')
         self.storage.require_available()

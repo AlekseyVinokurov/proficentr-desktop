@@ -21,6 +21,7 @@ def test_settings_registry_import_filter_card_links_and_restart(registry,monkeyp
         dialog.category.setCurrentIndex(dialog.category.findData('local'))
         dialog.fields['document_date'].setText('2020-01-02')
         dialog.fields['effective_date'].setText('2020-02-01')
+        dialog.readiness.setCurrentIndex(dialog.readiness.findData('final'))
         dialog.status.setCurrentIndex(dialog.status.findData('active'))
         dialog.sources={'pdf':r.pdf,'docx':r.docx}
         dialog.links.item(0).setCheckState(Qt.CheckState.Checked)
@@ -80,6 +81,7 @@ def test_new_revision_archive_and_history_same_card(registry,monkeypatch):
         assert dialog.previous.id==first.id
         assert dialog.sources=={'pdf':None,'docx':None}
         dialog.sources={'pdf':r.pdf,'docx':r.docx}
+        dialog.readiness.setCurrentIndex(dialog.readiness.findData('final'))
         dialog.status.setCurrentIndex(dialog.status.findData('active'))
         dialog.fields['edition'].setText('Вторая редакция')
         assert dialog.save();return dialog.result()

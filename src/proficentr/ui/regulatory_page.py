@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QFormLayout, QHB
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
-from proficentr.regulatory_documents import CATEGORIES, STATUSES, RegulatoryVersion
+from proficentr.regulatory_documents import CATEGORIES, STATUSES, READINESS, RegulatoryVersion
 from proficentr.ui.groups_page import make_table, fill_table, selected_id
 from proficentr.ui.templates_page import open_local_docx
 
@@ -61,13 +61,16 @@ def print_pdf(data, printer):
 
 
 class RegulatoryCard(QDialog):
-    def __init__(self, repository, version=None, *, new_revision=False, parent=None):
+    def __init__(self, repository, version=None, *, new_revision=False, approval=False, parent=None):
         super().__init__(parent); self.repository = repository
-        self.previous = version if new_revision else None
-        self.viewing = version is not None and not new_revision
+        self.approving = approval
+        self.previous = version if new_revision or approval else None
+        self.viewing = version is not None and not (new_revision or approval)
         self.saved_version = None; self.sources = {'pdf': None, 'docx': None}
-        self.setWindowTitle('Карточка нормативного документа' if self.viewing else 'Новая редакция' if new_revision else 'Добавить нормативный документ')
-        self.resize(780, 750); outer = QVBoxLayout(self)
+        self.setWindowTitle('Подписанная копия и утверждение' if self.approving else 'Карточка нормативного документа' if self.viewing else 'Новая редакция' if new_revision else 'Добавить нормативный документ')
+        self.resize(900, 750); outer = QVBoxLayout(self)
+        if version:
+            outer.addWidget(QLabel(f'Документ #{version.document_id} · сохранённая редакция #{version.id}'))
         scroll = QScrollArea(); scroll.setWidgetResizable(True); outer.addWidget(scroll)
         body = QWidget(); layout = QVBoxLayout(body); scroll.setWidget(body)
         self.revisions = QComboBox(); layout.addWidget(self.revisions); self.revisions.setVisible(self.viewing)
@@ -78,22 +81,26 @@ class RegulatoryCard(QDialog):
             else: edit.setMaxLength(10000)
             edit.setAccessibleName(caption); self.fields[key] = edit; form.addRow(caption, edit)
             if key.endswith('date'): edit.setPlaceholderText('ГГГГ-ММ-ДД')
-        self.category = QComboBox(); self.status = QComboBox()
+        self.category = QComboBox(); self.status = QComboBox(); self.readiness = QComboBox()
+        for key, caption in READINESS.items(): self.readiness.addItem(caption, key)
         for key, caption in CATEGORIES.items(): self.category.addItem(caption, key)
         for key, caption in STATUSES.items(): self.status.addItem(caption, key)
-        form.insertRow(1, 'Категория *', self.category); form.addRow('Статус', self.status)
+        form.insertRow(1, 'Категория *', self.category); form.addRow('Готовность редакции', self.readiness); form.addRow('Введение в действие', self.status)
         self.file_labels = {}
         for kind in ('pdf', 'docx'):
             row = QHBoxLayout(); label = QLabel('Не загружен'); label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True); self.file_labels[kind] = label; row.addWidget(label, 1)
             button = QPushButton('Выбрать ' + kind.upper()); button.clicked.connect(lambda checked=False,k=kind:self.pick(k))
-            button.setVisible(not self.viewing); row.addWidget(button); form.addRow('Основной PDF' if kind == 'pdf' else 'Исходник DOCX (необязательно)', row)
+            button.setVisible(not self.viewing and not (self.approving and kind=='docx')); row.addWidget(button); form.addRow('Основной PDF' if kind == 'pdf' else 'Исходник DOCX (необязательно)', row)
         layout.addLayout(form)
+        self.approval_button = QPushButton('Подписанная копия и реквизиты утверждения')
+        self.approval_button.setVisible(self.viewing); self.approval_button.clicked.connect(self.approval)
+        layout.addWidget(self.approval_button)
         layout.addWidget(QLabel('Связанные приказы, протоколы и другие документы (необязательно):'))
         self.links = QListWidget(); self.links.setMaximumHeight(110); layout.addWidget(self.links)
         self.events = QPlainTextEdit(); self.events.setReadOnly(True); self.events.setMaximumHeight(100)
         self.events.setVisible(self.viewing); layout.addWidget(self.events)
-        hint = QLabel('Действующий документ: PDF и дата документа. Для лицензии нужен номер; для устава и локальных актов — дата вступления в силу и основание утверждения. Новая редакция требует новой загрузки файлов; прежние сохраняются.')
+        hint = QLabel('Действующий документ: PDF и дата документа. Для лицензии нужен номер; для устава и локальных актов — дата вступления в силу и основание утверждения. Готовность редакции не означает утверждение. Подписанная копия и новые реквизиты сохраняются отдельной редакцией; прежние файлы сохраняются.')
         hint.setWordWrap(True); layout.addWidget(hint)
         row = QHBoxLayout()
         if not self.viewing:
@@ -105,12 +112,20 @@ class RegulatoryCard(QDialog):
         close = QPushButton('Закрыть'); close.clicked.connect(self.reject); row.addWidget(close); outer.addLayout(row)
         if self.viewing:
             for edit in self.fields.values(): edit.setReadOnly(True)
-            self.category.setEnabled(False); self.status.setEnabled(False)
+            self.category.setEnabled(False); self.status.setEnabled(False); self.readiness.setEnabled(False)
             self.revisions.currentIndexChanged.connect(self.change_revision)
             self.links.itemDoubleClicked.connect(self.follow_link)
             self.navigate(version)
         else:
             self.populate(version or RegulatoryVersion())
+            if approval:
+                for key, edit in self.fields.items():
+                    edit.setReadOnly(key not in ('number','document_date','effective_date','approval_basis'))
+                self.links.setEnabled(False)
+                self.readiness.setCurrentIndex(self.readiness.findData('final')); self.readiness.setEnabled(False)
+                self.category.setEnabled(False)
+                self.file_labels['docx'].setText('Сохранённый DOCX будет скопирован из архива' if version.docx_path else 'Исходник DOCX отсутствует')
+                self.status.setCurrentIndex(self.status.findData('draft'))
             if new_revision: self.status.setCurrentIndex(self.status.findData('draft')); self.fields['edition'].clear()
             available = {item.id: item for item in repository.search()}
             previous_targets = repository.links(version.id) if version else []
@@ -134,6 +149,7 @@ class RegulatoryCard(QDialog):
             else: edit.setText(getattr(version, key))
         self.category.setCurrentIndex(self.category.findData(version.category))
         self.status.setCurrentIndex(self.status.findData(version.status))
+        self.readiness.setCurrentIndex(self.readiness.findData(version.readiness))
         for kind, label in self.file_labels.items():
             label.setText(('Загружен · SHA-256: ' + getattr(version, kind + '_sha256')) if self.viewing and getattr(version, kind + '_path') else 'Не загружен')
         if self.viewing:
@@ -142,12 +158,14 @@ class RegulatoryCard(QDialog):
                 item = QListWidgetItem(target.title + ' · ' + target.edition + ' · ' + STATUSES[target.status])
                 item.setData(Qt.ItemDataRole.UserRole, target.id); self.links.addItem(item)
             self.events.setPlainText('\n'.join(f'{day} · {STATUSES[status]} · {note}' for status, day, note in self.repository.events(version.id)))
-            self.activate_button.setEnabled(version.status == 'draft' and self.repository.can_manage())
+            self.activate_button.setEnabled(version.status == 'draft' and version.readiness=='final' and self.repository.can_manage())
+            latest=self.repository.history(version.document_id)[0].id==version.id
+            self.approval_button.setEnabled(latest and version.status!='archived' and self.repository.can_manage())
 
     def navigate(self, version):
         self.revisions.blockSignals(True); self.revisions.clear()
         for item in self.repository.history(version.document_id):
-            self.revisions.addItem(f'{item.edition} · {STATUSES[item.status]} · {item.created_at}', item.id)
+            self.revisions.addItem(f'{item.edition} · {READINESS[item.readiness]} · {STATUSES[item.status]} · {item.created_at}', item.id)
         self.revisions.setCurrentIndex(self.revisions.findData(version.id)); self.revisions.blockSignals(False)
         self.populate(version)
 
@@ -167,11 +185,24 @@ class RegulatoryCard(QDialog):
         try:
             values = {k: e.toPlainText() if k == 'note' else e.text() for k, e in self.fields.items()}
             links = [self.links.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.links.count()) if self.links.item(i).checkState() == Qt.CheckState.Checked]
-            version = RegulatoryVersion(**values, category=self.category.currentData(), status=self.status.currentData())
-            self.saved_version = self.repository.add(version, **self.sources,
-                previous_id=self.previous.id if self.previous else None, links=links)
+            if self.approving:
+                self.saved_version = self.repository.approval_revision(self.previous.id,pdf=self.sources['pdf'],
+                    **{k:values[k] for k in ('number','document_date','effective_date','approval_basis')},
+                    activate=self.status.currentData()=='active')
+            else:
+                version = RegulatoryVersion(**values, category=self.category.currentData(), status=self.status.currentData(),readiness=self.readiness.currentData())
+                self.saved_version = self.repository.add(version, **self.sources,
+                    previous_id=self.previous.id if self.previous else None, links=links)
             self.accept(); return True
         except ERRORS as error: report(self, error); return False
+
+    def approval(self):
+        try:
+            dialog=RegulatoryCard(self.repository,self.current,approval=True,parent=self)
+            dialog.exec()
+            if dialog.saved_version:
+                self.navigate(dialog.saved_version)
+        except ERRORS as error: report(self,error)
 
     def activate(self):
         try:
@@ -211,7 +242,7 @@ class RegulatoryPage(QWidget):
         self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(180)
         self.timer.timeout.connect(self.refresh); self.search.textChanged.connect(lambda: self.timer.start())
         self.category.currentIndexChanged.connect(self.refresh); self.status.currentIndexChanged.connect(self.refresh)
-        self.table = make_table(('Наименование', 'Категория', 'Номер', 'Дата', 'Статус', 'Редакция'))
+        self.table = make_table(('Наименование', 'Категория', 'Номер', 'Дата', 'Готовность', 'Введение в действие', 'Редакция'))
         self.table.itemSelectionChanged.connect(self.selection_changed); self.table.itemDoubleClicked.connect(self.card)
         layout.addWidget(self.table)
         self.buttons = {}
@@ -234,7 +265,7 @@ class RegulatoryPage(QWidget):
     def refresh(self, *_):
         try:
             versions = self.repository.search(self.search.text(), self.category.currentData(), self.status.currentData()) if self.repository else []
-            fill_table(self.table, [(v.id, v.title, CATEGORIES[v.category], v.number, v.document_date, STATUSES[v.status], v.edition) for v in versions])
+            fill_table(self.table, [(v.id, v.title, CATEGORIES[v.category], v.number, v.document_date, READINESS[v.readiness], STATUSES[v.status], v.edition) for v in versions])
             self.message.setText(self.recovery_notice + 'Документов: ' + str(len(versions)) + '. Двойной щелчок — карточка и связанные документы.')
         except ERRORS as error:
             fill_table(self.table, []); report(self, error)

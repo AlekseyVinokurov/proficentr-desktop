@@ -66,7 +66,7 @@ class ProtocolDialog(QDialog):
         self.available = make_table(('ФИО','Программа','Начало','Окончание','Группа'))
         self.available.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection); content.addWidget(self.available)
         add = QPushButton('Добавить выбранные обучения (Ctrl / Shift)'); add.clicked.connect(self.add_trainings); content.addWidget(add)
-        self.results_table = make_table(('ФИО / программа / даты','Результат','Оценка','Квалификация / профессия / должность','Разряд / категория','Примечание'))
+        self.results_table = make_table(('ФИО / программа / даты','Результат','Оценка','Квалификация / профессия / должность','Разряд / категория','Примечание','Теоретическая часть (ПО)','Практическая часть (ПО)'))
         self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         self.results_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection); content.addWidget(self.results_table)
         remove = QPushButton('Убрать выделенные из протокола'); remove.clicked.connect(self.remove_trainings); content.addWidget(remove)
@@ -95,7 +95,7 @@ class ProtocolDialog(QDialog):
         for i in range(self.results_table.rowCount()):
             key = self.results_table.item(i,0).data(Qt.ItemDataRole.UserRole)
             rows.append(AttestationResult(key, self.results_table.cellWidget(i,1).currentData(),
-                *[self.results_table.item(i,j).text() for j in range(2,6)]))
+                *[self.results_table.item(i,j).text() for j in range(2,8)]))
         return rows
 
     def set_results(self, results):
@@ -110,7 +110,7 @@ class ProtocolDialog(QDialog):
             for key, label in RESULTS.items(): combo.addItem(label,key)
             combo.setCurrentIndex(combo.findData(result.result)); combo.currentIndexChanged.connect(self.changed)
             self.results_table.setCellWidget(i,1,combo)
-            for j, field in enumerate(('grade','qualification','qualification_grade','note'),start=2):
+            for j, field in enumerate(('grade','qualification','qualification_grade','note','theory_result','practical_result'),start=2):
                 self.results_table.setItem(i,j,QTableWidgetItem(getattr(result,field)))
 
     def _state(self):
@@ -130,6 +130,8 @@ class ProtocolDialog(QDialog):
             chair=self.chair.text(), members=self.members.toPlainText(), note=self.note.toPlainText(), template_id=self.template.currentData())
 
     def selection_changed(self):
+        self.results_table.setColumnHidden(6,self.direction.currentData()!='po')
+        self.results_table.setColumnHidden(7,self.direction.currentData()!='po')
         self.refresh_available(); self.refresh_templates(); self.changed()
 
     def refresh_available(self):
@@ -142,7 +144,7 @@ class ProtocolDialog(QDialog):
     def refresh_templates(self, previous=None):
         if previous is None: previous = self.template.currentData()
         self.template.clear(); self.template.addItem('Выберите активную форму',None)
-        versions = self.repository.suitable_templates(self.values())
+        versions = self.repository.suitable_templates(self.values(),[r.training_id for r in self.results()])
         for t in versions: self.template.addItem(f'{t.name} · {t.variant} · версия {t.version}',t.id)
         self.template.setCurrentIndex(max(0,self.template.findData(previous)))
         if previous is None and len(versions) == 1: self.template.setCurrentIndex(1)

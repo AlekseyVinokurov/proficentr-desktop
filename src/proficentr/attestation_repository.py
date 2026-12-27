@@ -2,14 +2,12 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import date
-from io import BytesIO
 import hashlib
 import json
 import re
 import sqlite3
 from uuid import uuid4
 
-from docx import Document
 from proficentr.attestations import AttestationError, AttestationProtocol, AttestationResult, KINDS, RESULTS
 from proficentr.contract_repository import ContractRepository, encoded
 from proficentr.contracts import number_key
@@ -17,6 +15,7 @@ from proficentr.docx_context import SCHEMA, validate_context, empty_context
 from proficentr.docx_engine import generate_document, publish_docx, read_docx, render_docx, validate_package
 from proficentr.document_templates import TemplateRepository
 from proficentr.students import iso_date
+from proficentr.document_requirements import assessment_requirements, missing_requirements
 
 FIELDS = tuple(asdict(AttestationProtocol()))
 DRAFT_FIELDS = ('protocol_date', 'attestation_date', 'direction', 'kind', 'group_id', 'historical_number', 'chair', 'members', 'note', 'template_id')
@@ -131,12 +130,19 @@ class AttestationRepository:
                 key = self.connection.execute(
                     f"INSERT INTO attestation_protocols ({', '.join(DRAFT_FIELDS)}) VALUES ({', '.join('?' for _ in DRAFT_FIELDS)})",  # nosec B608 # Fixed fields.
                     values).lastrowid
-            self.connection.executemany('INSERT INTO attestation_results(protocol_id,position,training_id,result,grade,qualification,qualification_grade,note) VALUES (?,?,?,?,?,?,?,?)',
+            self.connection.executemany('INSERT INTO attestation_results(protocol_id,position,training_id,result,grade,qualification,qualification_grade,note,theory_result,practical_result) VALUES (?,?,?,?,?,?,?,?,?,?)',
                 [(key, i, *[getattr(r, field) for field in RESULT_FIELDS]) for i, r in enumerate(results)])
         return self.load(key)
 
     def suitable_templates(self, protocol, ids=None):
-        return [t for t in self.templates.list_versions('protocol_' + protocol.direction) if t.active]
+        ids = self.training_ids(protocol.id) if ids is None and protocol.id else ids
+        program_kind = ''
+        if ids:
+            row = self.connection.execute('SELECT program_snapshot FROM trainings WHERE id=?', (ids[0],)).fetchone()
+            if row:
+                program_kind = json.loads(row[0])['kind']
+        return [t for t in self.templates.list_versions('protocol_' + protocol.direction)
+                if t.active and self.templates.matches_program_kind(t, program_kind)]
 
     def _context(self, protocol, trainings, results):
         context = empty_context()
@@ -148,8 +154,8 @@ class AttestationRepository:
             fields = tuple(k for k in SCHEMA['student'] if k != 'full_name')
             student = self._entity('students', fields, t['student_id'])
             student['full_name'] = ' '.join(student[k] for k in ('surname', 'first_name', 'patronymic') if student[k])
-            student.update(start_date=t['start_date'], end_date=t['end_date'], attestation_result=RESULTS[result.result] if result.result else '',
-                           grade=result.grade, qualification=result.qualification, qualification_grade=result.qualification_grade, attestation_note=result.note)
+            student.update(assessment_components_recorded=bool(result.theory_result or result.practical_result), start_date=t['start_date'], end_date=t['end_date'], attestation_result=RESULTS[result.result] if result.result else '',
+                           grade=result.grade, qualification=result.qualification, qualification_grade=result.qualification_grade, attestation_note=result.note,theory_result=result.theory_result,practical_result=result.practical_result)
             students.append(student)
         context['students'] = students
         if len(students) == 1:
@@ -162,7 +168,7 @@ class AttestationRepository:
         if protocol.group_id:
             context['group'] = self._entity('training_groups', tuple(SCHEMA['group']), protocol.group_id)
             context['group'].update({k: context['training'][k] for k in ('start_date', 'end_date')})
-        context['protocol'].update(number='ПРОЕКТ — НЕ ЗАРЕГИСТРИРОВАН', date=protocol.protocol_date, attestation_date=protocol.attestation_date,
+        context['protocol'].update(number='________', date=protocol.protocol_date, attestation_date=protocol.attestation_date,
                                    kind=protocol.kind, chair=protocol.chair, members=protocol.members, note=protocol.note)
         context['document'].update(number=context['protocol']['number'], date=protocol.protocol_date, is_test=False, is_draft=True)
         return validate_context(self.templates.complete_context(context))
@@ -173,6 +179,8 @@ class AttestationRepository:
             raise AttestationError('Формировать и регистрировать можно только черновик.')
         results = self.results(protocol_id)
         trainings = self._trainings(protocol, results)
+        if missing_requirements(assessment_requirements(protocol.direction,[asdict(r) for r in results])):
+            raise AttestationError('Для успешного квалификационного экзамена ПО укажите результаты теоретической и практической частей (273-ФЗ, статья 74).')
         context = self._context(protocol, trainings, results)
         candidates = self.suitable_templates(protocol)
         template = next((t for t in candidates if t.id == protocol.template_id), None)
@@ -180,7 +188,7 @@ class AttestationRepository:
             template = candidates[0]
         if template is None:
             raise AttestationError('Загрузите и активируйте соответствующий шаблон protocol_' + protocol.direction + ' через «Настройки → Шаблоны документов». При нескольких вариантах выберите один.')
-        self.templates.source(template.id)
+        self.templates.require_complete(template.id, context)
         results = [asdict(r) for r in results]
         signature = hashlib.sha256(encoded({'draft': asdict(protocol), 'context': context, 'trainings': trainings, 'results': results, 'template': asdict(template)}).encode()).hexdigest()
         return ProtocolReview(signature, template.id, context, trainings, results)
@@ -193,12 +201,7 @@ class AttestationRepository:
         with self.transaction():
             review = self._review(protocol_id)
             data = render_docx(read_docx(self.templates.source(review.template_id).path), review.context)
-            # A draft is visibly marked even if the uploaded form omits document.is_draft.
-            document = Document(BytesIO(data))
-            stamp = document.add_paragraph('ПРОЕКТ ПРОТОКОЛА — НЕ ЗАРЕГИСТРИРОВАН. Результаты не подтверждены.')
-            document.element.body.insert(0, stamp._p)
-            stream = BytesIO(); document.save(stream)
-            path = publish_docx(stream.getvalue(), self._exports('protocol-drafts') / ('DRAFT-marked-' + uuid4().hex + '.docx'))
+            path = publish_docx(data, self._exports('protocol-drafts') / ('preview-' + uuid4().hex + '.docx'))
         return path, review
 
     def _advance(self, year, value):
@@ -263,6 +266,8 @@ class AttestationRepository:
             results = self.results(protocol_id)
             if not results or any(not r.result for r in results):
                 raise AttestationError('Для каждого включённого слушателя должен быть указан результат. Оформите новый полный протокол.')
+            if missing_requirements(assessment_requirements(protocol.direction,[asdict(r) for r in results])):
+                raise AttestationError('В протоколе ПО не учтены теоретическая и практическая части. Оформите полный протокол с сохранением истории.')
             self.verify_document(protocol_id)
             self.connection.execute("UPDATE attestation_protocols SET state='signed', signed_date=?, confirmed_at=CURRENT_TIMESTAMP, confirmed_by=?, revision=revision+1 WHERE id=?", (signed_date, confirmed_by, protocol_id))
         return self.load(protocol_id)

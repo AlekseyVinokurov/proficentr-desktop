@@ -1,13 +1,17 @@
-"""Главное окно и навигация P01."""
+"""Main window and operator navigation."""
+
+import sqlite3
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtCore import QSignalBlocker
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QListWidget, QMainWindow, QStackedWidget,
-    QVBoxLayout, QWidget, QTabWidget,
+    QHBoxLayout, QMessageBox, QListWidget, QMainWindow, QStackedWidget,
+    QWidget, QTabWidget,
 )
 from proficentr.storage import Storage
+from proficentr.ui.dashboard_page import DashboardPage
 from proficentr.admission import AdmissionRepository
 from proficentr.ui.admission_page import AdmissionPage
 from proficentr.ui.settings_page import SettingsPage
@@ -43,18 +47,24 @@ class MainWindow(QMainWindow):
     def __init__(self, database_path: Path, storage: Storage | None = None, database=None):
         super().__init__()
         self.setWindowTitle("Proficentr Desktop")
-        self.resize(1080, 700)
-        self.setMinimumSize(760, 480)
+        available = self.screen().availableGeometry()
+        self.resize(min(1080, available.width()), min(700, available.height() - 48))
+        self.setMinimumSize(760, 420)
         root = database_path.parent.parent if database_path.parent.name == "database" else database_path.parent
-        self.attestation_repository = AttestationRepository(database.connection, storage or Storage(root)) if database else None
+        storage = storage or Storage(root)
+        self.attestation_repository = AttestationRepository(database.connection, storage) if database else None
         container = QWidget()
         layout = QHBoxLayout(container)
         self.navigation = QListWidget()
         self.navigation.setAccessibleName("Разделы приложения")
         self.navigation.addItems(SECTIONS)
-        self.navigation.setFixedWidth(190)
+        self.navigation.setFixedWidth(self.navigation.sizeHintForColumn(0) + 20)
         self.pages = QStackedWidget()
         for section in SECTIONS:
+            if section == "Главная":
+                self.dashboard = DashboardPage(database.connection if database else None)
+                self.pages.addWidget(self.dashboard)
+                continue
             if section == "Слушатели":
                 self.students_page = StudentsPage(StudentRepository(database.connection) if database else None)
                 self.pages.addWidget(self.students_page)
@@ -72,16 +82,15 @@ class MainWindow(QMainWindow):
                 self.pages.addWidget(self.groups_page)
                 continue
             if section == "Приём на обучение":
-                self.admission_page = AdmissionPage(AdmissionRepository(database.connection, storage or Storage(root)) if database else None)
+                self.admission_page = AdmissionPage(AdmissionRepository(database.connection, storage) if database else None)
                 self.pages.addWidget(self.admission_page)
                 continue
             if section == "Документы":
-                root = database_path.parent.parent if database_path.parent.name == "database" else database_path.parent
-                self.contracts_page = ContractsPage(ContractRepository(database.connection, storage or Storage(root)) if database else None)
-                self.orders_page = EnrollmentOrdersPage(EnrollmentOrderRepository(database.connection, storage or Storage(root)) if database else None)
-                self.attestations_page = AttestationsPage(AttestationRepository(database.connection, storage or Storage(root)) if database else None)
-                self.completion_orders_page = CompletionOrdersPage(CompletionRepository(database.connection, storage or Storage(root)) if database else None)
-                self.issued_documents_page = IssuedDocumentsPage(IssuedDocumentRepository(database.connection, storage or Storage(root)) if database else None)
+                self.contracts_page = ContractsPage(ContractRepository(database.connection, storage) if database else None)
+                self.orders_page = EnrollmentOrdersPage(EnrollmentOrderRepository(database.connection, storage) if database else None)
+                self.attestations_page = AttestationsPage(self.attestation_repository)
+                self.completion_orders_page = CompletionOrdersPage(CompletionRepository(database.connection, storage) if database else None)
+                self.issued_documents_page = IssuedDocumentsPage(IssuedDocumentRepository(database.connection, storage) if database else None)
                 self.documents_page = QTabWidget()
                 self.documents_page.addTab(self.contracts_page, "Договоры")
                 self.documents_page.addTab(self.orders_page, "Приказы о зачислении")
@@ -91,40 +100,34 @@ class MainWindow(QMainWindow):
                 self.pages.addWidget(self.documents_page)
                 continue
             if section == "ФИС ФРДО":
-                self.frdo_preparation_page = FrdoPreparationPage(FrdoPreparationRepository(database.connection, storage or Storage(root)) if database else None)
+                self.frdo_preparation_page = FrdoPreparationPage(FrdoPreparationRepository(database.connection, storage) if database else None)
                 self.pages.addWidget(self.frdo_preparation_page)
                 continue
             if section == "Настройки":
-                root = database_path.parent.parent if database_path.parent.name == "database" else database_path.parent
-                self.settings_page = SettingsPage(database_path, storage or Storage(root), database)
+                self.settings_page = SettingsPage(database_path, storage, database)
                 self.pages.addWidget(self.settings_page)
                 continue
-            page = QWidget()
-            content = QVBoxLayout(page)
-            content.setContentsMargins(24, 20, 24, 20)
-            title = QLabel(section)
-            font = title.font()
-            font.setPointSize(20)
-            font.setBold(True)
-            title.setFont(font)
-            content.addWidget(title)
-            if section == "Главная":
-                description = "Добро пожаловать в Proficentr Desktop.\nВыберите раздел в меню слева."
-            else:
-                description = "Раздел подготовлен. Функции будут добавлены на следующих этапах."
-            label = QLabel(description)
-            label.setWordWrap(True)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            content.addWidget(label)
-            content.addStretch()
-            self.pages.addWidget(page)
         layout.addWidget(self.navigation)
-        layout.addWidget(self.pages, 1)
+        from PySide6.QtWidgets import QVBoxLayout
+        content = QVBoxLayout()
+        content.addWidget(self.settings_page.about_page.banner)
+        from PySide6.QtWidgets import QScrollArea
+        viewport = QScrollArea()
+        viewport.setFrameShape(QScrollArea.Shape.NoFrame)
+        viewport.setWidgetResizable(True)
+        viewport.setWidget(self.pages)
+        content.addWidget(viewport, 1)
+        layout.addLayout(content, 1)
         self.setCentralWidget(container)
         self.navigation.currentRowChanged.connect(self._navigate)
+        self._connect_dashboard()
+        self._configure_search()
         self.navigation.setCurrentRow(0)
         self.groups_page.admission_requested.connect(self._open_admission)
+        self.admission_page.workflow_requested.connect(self._open_workflow_action)
+        self.issued_documents_page.workflow_requested.connect(self._open_workflow_action)
         self.admission_page.templates_requested.connect(self._open_templates)
+        self.frdo_preparation_page.templates_requested.connect(self._open_frdo_templates)
         self.admission_page.enrollment_requested.connect(self._create_order)
         self.admission_page.contract_requested.connect(self._create_contract)
         self.groups_page.contract_requested.connect(self._create_contract)
@@ -134,6 +137,92 @@ class MainWindow(QMainWindow):
         self.groups_page.issuance_requested.connect(self._create_issued)
         self.issued_documents_page.templates_requested.connect(self._open_templates)
         self.completion_orders_page.templates_requested.connect(self._open_templates)
+        if database and getattr(database.connection, "session", None):
+            from proficentr.ui.security import attach_session
+            attach_session(self, database, storage)
+
+    def _connect_dashboard(self):
+        home = self.dashboard
+        for button, page in ((home.groups, self.groups_page), (home.admission, self.admission_page),
+                             (home.frdo, self.frdo_preparation_page)):
+            button.clicked.connect(lambda checked=False, target=page: self._show_page(target))
+        home.contacts.clicked.connect(self._show_missing_contacts)
+        for button, page in ((home.contracts, self.contracts_page), (home.enrollment, self.orders_page),
+                             (home.assessment, self.attestations_page), (home.completion, self.completion_orders_page),
+                             (home.issuance, self.issued_documents_page)):
+            button.clicked.connect(lambda checked=False, target=page: self._show_register(target))
+
+    def _show_page(self, page: QWidget) -> None:
+        self.navigation.setCurrentRow(self.pages.indexOf(page))
+
+    def _show_missing_contacts(self):
+        self.students_page.show_missing_contacts()
+        self._show_page(self.students_page)
+
+    def _show_register(self, page: QWidget) -> None:
+        if page is self.issued_documents_page:
+            page.clear_filters()
+        page.search.clear()
+        page.timer.stop()
+        self.documents_page.setCurrentWidget(page)
+        self._show_page(self.documents_page)
+        page.search.setFocus()
+
+    def _configure_search(self):
+        self.search_fields = [page.search for page in (
+            self.students_page, self.counterparties_page, self.programs_page,
+            self.groups_page, self.groups_page.individual, self.contracts_page,
+            self.orders_page, self.attestations_page, self.completion_orders_page,
+            self.issued_documents_page,
+        )]
+        for field in self.search_fields:
+            field.setClearButtonEnabled(True)
+        QShortcut(QKeySequence.StandardKey.Find, self, activated=self._focus_search)
+
+    def _focus_search(self):
+        for field in self.search_fields:
+            if field.isVisible() and field.isEnabled():
+                field.setFocus()
+                field.selectAll()
+                return
+
+    def _open_frdo(self, training_id: int) -> None:
+        page = self.frdo_preparation_page
+        try:
+            document = self.issued_documents_page.repository.registered_for(training_id)
+            if document:
+                page.set_document_filters(document)
+        except (sqlite3.Error, ValueError):
+            QMessageBox.warning(self, "ФИС ФРДО", "Не удалось прочитать реквизиты выпускного документа.")
+            return
+        self._show_page(page)
+        if document:
+            page.select_document(document.id)
+
+    def _open_workflow_action(self, stage, record_id):
+        registers = {"contract_record": self.contracts_page, "enrollment_record": self.orders_page,
+                     "assessment_record": self.attestations_page, "completion_record": self.completion_orders_page}
+        if stage in registers:
+            page = registers[stage]
+            self._show_register(page)
+            page.refresh(select_id=record_id)
+            page.open_card(record_id)
+            return
+        if stage=='admission':
+            self._open_admission(record_id);return
+        if stage=='frdo':
+            self._open_frdo(record_id)
+            return
+        if stage=='supplement':
+            document=self.issued_documents_page.repository.registered_for(record_id)
+            if document:
+                from proficentr.ui.issuance_evidence_dialogs import SupplementsDialog
+                SupplementsDialog(self.issued_documents_page.repository,document.id,self).exec()
+            return
+        handlers={'contract':self._create_contract,'enrollment':self._create_order,'assessment':self._create_attestation,
+                  'completion':self._create_completion,'issuance':self._create_issued}
+        if stage in handlers:
+            handlers[stage]([record_id],None)
 
     def _open_admission(self, training_id):
         self.navigation.setCurrentRow(SECTIONS.index("Приём на обучение"))
@@ -144,7 +233,14 @@ class MainWindow(QMainWindow):
         self.documents_page.setCurrentWidget(self.contracts_page)
         self.contracts_page.open_card(training_ids=training_ids, group_id=group_id)
 
+    def _open_frdo_templates(self):
+        self._show_page(self.settings_page)
+        self.settings_page.tabs.setCurrentWidget(self.settings_page.frdo_page)
+
     def _open_templates(self):
+        if not self.settings_page.templates_page.isEnabled():
+            QMessageBox.information(self, "Шаблоны", "Для подключения формы обратитесь к администратору.")
+            return
         self.navigation.setCurrentRow(SECTIONS.index("Настройки"))
         self.settings_page.tabs.setCurrentWidget(self.settings_page.templates_page)
 
@@ -175,7 +271,10 @@ class MainWindow(QMainWindow):
                     with QSignalBlocker(self.navigation):
                         self.navigation.setCurrentRow(SECTIONS.index("Настройки"))
                     return
+            if self.pages.widget(index) is self.dashboard:
+                self.dashboard.refresh()
             self.pages.setCurrentIndex(index)
+            self.pages.setMinimumSize(self.pages.currentWidget().minimumSizeHint())
             self.statusBar().showMessage(f"Готово • {SECTIONS[index]}")
 
     def closeEvent(self, event):

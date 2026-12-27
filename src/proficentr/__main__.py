@@ -1,13 +1,13 @@
 """Запуск: python -m proficentr."""
 
 import argparse
-import json
-import os
 from contextlib import ExitStack
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QLibraryInfo, QTranslator
+from PySide6.QtGui import QFontMetrics
+from PySide6.QtWidgets import QStyle
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from proficentr.services import open_database, prepare_storage
@@ -42,9 +42,18 @@ def main() -> int:
             return 1
     app = QApplication([sys.argv[0]])
     app.setApplicationName("Proficentr Desktop")
+    translator = QTranslator(app)
+    translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    translated = translator.load("qtbase_ru", translations)
+    if translated:
+        app.installTranslator(translator)
+    app.setWindowIcon(app.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
     locks = ExitStack()
     try:
-        from proficentr.instance import exclusive
+        from proficentr.instance import exclusive, storage_lock
+        if args.update_ready:
+            from proficentr.updater import validate_restart
+            validate_restart(args.update_ready)
         if not args.update_ready:
             # Only briefly test the update lock; the app lock lives until shutdown.
             with exclusive("update"):
@@ -59,17 +68,33 @@ def main() -> int:
             if not selected:
                 return 0
             storage = prepare_storage(Path(selected))
+        locks.enter_context(storage_lock(storage.root))
         with open_database(storage) as database:
+            if args.smoke_test and database.connection.session:
+                raise PermissionError("Проверка запуска доступна только для тестовой базы без пользователей.")
+            if not args.smoke_test:
+                from proficentr.ui.security import credentials
+                session = database.access
+                session.storage_locked = True
+                if not credentials(session, ready=args.update_ready):
+                    return 0
             window = MainWindow(database.path, storage, database)
             window.show()
-            if args.update_ready:
-                # This acknowledgement follows migrations and construction of all pages.
-                QTimer.singleShot(0, lambda: args.update_ready.write_text(json.dumps({"pid": os.getpid()}), encoding="ascii"))
             if not args.smoke_test:
                 window.settings_page.about_page.schedule_check()
             if args.smoke_test:
+                if (not translated or app.windowIcon().isNull()
+                        or not QFontMetrics(app.font()).inFontUcs4(ord("Я"))
+                        or QCoreApplication.translate("QPlatformTheme", "Cancel") == "Cancel"):
+                    raise RuntimeError("Проверьте русские ресурсы Qt, шрифт и значок.")
+                scale = window.devicePixelRatioF()
+                width, height = int(1366 / scale), int(768 / scale) - 64
+                window.resize(width, height)
                 for index in range(len(SECTIONS)):
                     window.navigation.setCurrentRow(index)
+                    app.processEvents()
+                    if window.width() > width or window.height() > height or not window.pages.currentWidget().isVisible():
+                        raise RuntimeError("Раздел не помещается в рабочую область.")
                     expected = index
                     if window.pages.currentIndex() != expected:
                         raise RuntimeError("Не работает навигация.")
@@ -121,13 +146,18 @@ def main() -> int:
                 if issued.search(state='registered'):
                     issued.export_xlsx('1900-01-01', '9999-12-31')
                 QTimer.singleShot(200, app.quit)
-            return app.exec()
+            result = app.exec()
+            # Dispose Qt children before Python tears down the application and its signal targets.
+            window.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            return result
     except Exception as error:
         if args.smoke_test:
             return 1
         QMessageBox.critical(None, "Ошибка запуска", f"Не удалось запустить приложение.\n{error}")
         return 1
     finally:
+        app.removeTranslator(translator)
         locks.close()
 
 

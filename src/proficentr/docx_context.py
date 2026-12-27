@@ -9,15 +9,32 @@ STUDENT_FIELDS = "full_name surname first_name patronymic birth_date snils citiz
 CUSTOMER_FIELDS = "full_name short_name kind inn kpp ogrn legal_address actual_address postal_address phone email bank_name bik settlement_account correspondent_account representative_name representative_position authority_basis power_of_attorney birth_date registration_address passport_series passport_number passport_issued_by passport_issue_date passport_department_code".split()
 PROGRAM_FIELDS = "name direction kind hours code edition qualification grade".split()
 TRAINING_FIELDS = "start_date end_date state".split()
-ATTESTATION_FIELDS = "attestation_result grade qualification qualification_grade attestation_note".split()
+ATTESTATION_FIELDS = "assessment_components_recorded attestation_result grade qualification qualification_grade attestation_note".split()
 COMPLETION_FIELDS = "completion_date completion_basis protocol_number protocol_date attestation_date".split()
 WORK_FIELDS = ['actual_study_end_date', 'admission_basis', 'attestation_basis', 'attestation_form', 'certificate_basis', 'certificate_number', 'completed_hours', 'contract_place', 'contract_total_words', 'customer_bank_details', 'customer_contact', 'director_authority', 'education_basis', 'education_type', 'effective_date', 'expulsion_basis_documents', 'expulsion_legal_basis', 'identity_document', 'organization_bank_details', 'organization_city', 'organization_contact', 'program_type', 'qualification_basis', 'qualification_grade_line', 'recipient_authority', 'recipient_full_name', 'registry_period', 'report_date', 'responsible_full_name', 'retraining_outcome_text', 'student_contact', 'student_full_name_dative', 'study_form', 'study_outcome']
 WORK_FIELDS.extend(('qualification_document_type','training_price'))
 ROW_WORK_FIELDS = ['assessment_result', 'contract_details', 'expulsion_reason', 'practical_result', 'practical_task', 'program_hours', 'program_name', 'program_type', 'qualification_document_type', 'row_number', 'study_form', 'theory_result', 'training_price']
+# These source fields require explicit supplementary input without inferred values.
+N03_MANUAL_FIELDS = '''license_details secretary_full_name chairperson_full_name
+professional_activity_statement qualification_statement profession_name qualification_result
+program_type_and_direction distance_learning executor_inn_kpp
+executor_representative_title_name_genitive customer_inn_kpp
+customer_representative_title_name_genitive customer_signature_name customer_signature_title
+vat_terms admission_documents_list admission_qualification_details application_date
+student_agreement_date student_agreement_number student_payment_schedule
+specification_date specification_version enrollment_contract_basis enrollment_date
+dismissal_date commission_chair_name commission_chair_position commission_end_date
+commission_member_name commission_member_position commission_secretary_name
+commission_secretary_position commission_start_date attestation_authority_basis
+attestation_authority_details attestation_decision attestation_notes attestor_name
+attestor_role quorum_details commission_present_details employer_representative_details
+consent_date'''.split()
+WORK_FIELDS.extend(N03_MANUAL_FIELDS + ['attestation_result', 'practical_result', 'theory_result'])
+ROW_WORK_FIELDS.extend(['application_date', 'distance_learning', 'enrollment_contract_basis', 'enrollment_date', 'attestation_decision'])
 SCHEMA = {
     "work": dict.fromkeys(WORK_FIELDS),
     "commission": [dict.fromkeys(("member_full_name", "member_role_and_position", "member_role"))],
-    "modules": [dict.fromkeys(("module_name", "module_completed_hours", "module_result"))],
+    "modules": [dict.fromkeys(("module_name", "module_completed_hours", "module_result", "row_number", "module_control_form"))],
     "documents": [dict.fromkeys(("row_number", "student_full_name", "program_name", "document_type", "document_series", "document_number", "registration_number", "issue_date", "delivery_summary", "delivery_evidence"))],
     "admission": dict.fromkeys("title scope pd_basis pd_reference pd_scope valid_until".split()),
     "issued": dict.fromkeys("kind number date blank_series blank_number completion_date completion_order_number completion_order_date qualification qualification_grade".split()),

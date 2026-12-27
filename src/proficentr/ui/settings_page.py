@@ -62,7 +62,7 @@ class SettingsPage(QWidget):
         repository = TrainingCenterRepository(database.connection, storage) if database else None
         self.center_page = TrainingCenterPage(repository)
         self.tabs.addTab(self.center_page, "Учебный центр")
-        self.about_page = AboutPage(storage)
+        self.about_page = AboutPage(storage, getattr(database.connection, "session", None) if database else None)
         self.tabs.addTab(self.about_page, "О программе")
         self.templates_page = TemplatesPage(TemplateRepository(database.connection, storage) if database else None)
         self.tabs.addTab(self.templates_page, "Шаблоны документов")

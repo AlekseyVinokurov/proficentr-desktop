@@ -4,7 +4,7 @@ import json
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QHeaderView, QHBoxLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QHeaderView, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
@@ -82,11 +82,10 @@ class TrainingList(QWidget):
         for button in (self.add_button, self.open_button, self.exclude_button):
             buttons.addWidget(button)
         layout.addLayout(buttons)
-        documents = QHBoxLayout()
+        documents = QGridLayout()
         self.admission_button = QPushButton("Приём на обучение")
         self.admission_button.clicked.connect(lambda: self.admission_requested.emit(selected_id(self.table)))
-        documents.addWidget(self.admission_button)
-        self.order_button = QPushButton("Создать приказ")
+        self.order_button = QPushButton("Приказ о зачислении")
         self.order_button.clicked.connect(lambda: self.order_requested.emit([selected_id(self.table)] if selected_id(self.table) else [], self.group_id))
         self.attestation_button = QPushButton("Аттестация")
         self.attestation_button.clicked.connect(lambda: self.attestation_requested.emit([selected_id(self.table)] if selected_id(self.table) else [], self.group_id))
@@ -94,7 +93,9 @@ class TrainingList(QWidget):
         self.completion_button.clicked.connect(lambda: self.completion_requested.emit([selected_id(self.table)] if selected_id(self.table) else [], self.group_id))
         self.issued_button = QPushButton("Выпускные документы")
         self.issued_button.clicked.connect(lambda: self.issuance_requested.emit([selected_id(self.table)] if selected_id(self.table) else [], self.group_id))
-        documents.addWidget(self.contract_button); documents.addWidget(self.order_button); documents.addWidget(self.attestation_button); documents.addWidget(self.completion_button); documents.addWidget(self.issued_button)
+        for index, button in enumerate((self.admission_button, self.contract_button, self.order_button,
+                                        self.attestation_button, self.completion_button, self.issued_button)):
+            documents.addWidget(button, index // 3, index % 3)
         layout.addLayout(documents)
         self.table = make_table(("ФИО", "Программа (снимок)", "Начало", "Окончание", "Состояние", "Подтверждённая аттестация", "Основание"))
         self.table.cellDoubleClicked.connect(lambda: self.open_selected())
@@ -121,6 +122,8 @@ class TrainingList(QWidget):
         self.exclude_button.setEnabled(bool(item and item.text() == STATES[PREPARATION]))
 
     def refresh(self, select_id=None):
+        if select_id is None:
+            select_id = selected_id(self.table)
         try:
             rows = self.repository.list_trainings(group_id=self.group_id, query=self.search.text(),
                                                   include_excluded=self.show_excluded.isChecked()) if self.repository else []
@@ -246,8 +249,8 @@ class GroupsPage(QWidget):
         for button in (self.add_button, self.open_button, self.members_button, self.archive_button):
             buttons.addWidget(button)
         content.addLayout(buttons)
-        documents = QHBoxLayout()
-        self.order_button = QPushButton("Создать приказ")
+        documents = QGridLayout()
+        self.order_button = QPushButton("Приказ о зачислении")
         self.order_button.clicked.connect(lambda: self.order_requested.emit([], selected_id(self.table)))
         self.attestation_button = QPushButton("Аттестация")
         self.attestation_button.clicked.connect(lambda: self.attestation_requested.emit([], selected_id(self.table)))
@@ -255,7 +258,9 @@ class GroupsPage(QWidget):
         self.completion_button.clicked.connect(lambda: self.completion_requested.emit([], selected_id(self.table)))
         self.issued_button = QPushButton("Выпускные документы")
         self.issued_button.clicked.connect(lambda: self.issuance_requested.emit([], selected_id(self.table)))
-        documents.addWidget(self.contract_button); documents.addWidget(self.order_button); documents.addWidget(self.attestation_button); documents.addWidget(self.completion_button); documents.addWidget(self.issued_button)
+        for index, button in enumerate((self.contract_button, self.order_button,
+                                        self.attestation_button, self.completion_button, self.issued_button)):
+            documents.addWidget(button, index // 3, index % 3)
         content.addLayout(documents)
         self.table = make_table(("Группа", "Программа", "Начало", "Окончание", "Состояние"))
         self.table.cellDoubleClicked.connect(lambda: self.open_selected())
@@ -295,6 +300,8 @@ class GroupsPage(QWidget):
         self.archive_button.setText("Вернуть в активные" if item and item.text() == "Архивная" else "В архив")
 
     def refresh(self, select_id=None):
+        if select_id is None:
+            select_id = selected_id(self.table)
         try:
             rows = self.repository.search_groups(self.search.text(), active=self.active_filter.currentData()) if self.repository else []
             fill_table(self.table, [(*row[:-1], "Активная" if row[-1] else "Архивная") for row in rows])

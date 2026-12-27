@@ -57,6 +57,9 @@ def validate_program(program: Program) -> Program:
     for name in ('dpo_area', 'dpo_group', 'po_profession'):
         if not isinstance(getattr(program, name), str) or len(getattr(program, name)) > 1000:
             raise ValueError("Классификаторы программы должны быть строками длиной до 1000 символов.")
+    for field in (program.qualification, program.grade):
+        if not isinstance(field, str) or any(not char.isprintable() and not char.isspace() for char in field):
+            raise ValueError("Проверьте текст квалификации и разряда. Удалите служебные символы.")
     values = asdict(program)
     for field, value in values.items():
         if field not in {"id", "hours", "active", "dpo_area", "dpo_group", "po_profession"}:

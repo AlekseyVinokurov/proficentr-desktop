@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
-from io import BytesIO
 import hashlib
 import json
 import re
@@ -10,7 +9,6 @@ import shutil
 import sqlite3
 from uuid import uuid4
 
-from docx import Document
 from proficentr.contract_repository import ContractRepository, encoded
 from proficentr.contracts import number_key
 from proficentr.docx_context import SCHEMA, validate_context, empty_context
@@ -167,6 +165,11 @@ class EnrollmentOrderRepository:
                 raise OrderError('Групповой приказ включает только выбранные обучения одной группы.')
             self._entity('programs', ('id',), row['program_id'])
             validate_dates(row['start_date'], row['end_date'])
+            from proficentr.program_repository import ProgramRepository
+            try:
+                ProgramRepository(self.connection).require_effective(row['program_id'], row['start_date'])
+            except ValueError as error:
+                raise OrderError(str(error)) from error
             snapshot = json.loads(row['program_snapshot'])
             if set(snapshot) - {'dpo_area', 'dpo_group', 'po_profession'} != {'full_name','direction','kind','hours','code','edition','qualification','grade'}:
                 raise OrderError('Повреждён снимок программы.')
@@ -174,7 +177,7 @@ class EnrollmentOrderRepository:
                 raise OrderError('Нужны одна программа и одинаковый снимок её редакции.')
             student = self._student(row['student_id'])
             if not is_adult(iso_date(student['birth_date'], 'Дата рождения'), iso_date(row['start_date'], 'Дата начала')):
-                raise OrderError('На дату начала обучения слушателю должно исполниться 18 лет.')
+                raise OrderError('Текущая модель приёма рассчитана на совершеннолетних (18 лет на дату начала). Обучение несовершеннолетнего требует отдельного решения и проверки представительства.')
             result.append(row)
         return result
 
@@ -229,6 +232,9 @@ class EnrollmentOrderRepository:
         if not context['center']['full_name']:
             raise OrderError('Заполните карточку учебного центра в настройках.')
         students = [dict(self._student(t['student_id']), start_date=t['start_date'], end_date=t['end_date']) for t in trainings]
+        admission=AdmissionRepository(self.connection,self.storage)
+        for student,training in zip(students,trainings):
+            student.update(admission.enrollment_row(training['id']))
         context['students'] = students
         if len(students) == 1:
             context['student'] = {key: students[0][key] for key in SCHEMA['student']}
@@ -242,13 +248,13 @@ class EnrollmentOrderRepository:
             if mixed:
                 context['group'].update(start_date='', end_date='')
         context['order'].update(kind=order.kind, student_count=len(students))
-        context['document'].update(number='ПРОЕКТ — НЕ ЗАРЕГИСТРИРОВАН', date=order.order_date, is_test=False, is_draft=True)
+        context['document'].update(number='________', date=order.order_date, is_test=False, is_draft=True)
         return validate_context(self.templates.complete_context(context))
 
     def suitable_templates(self, order, training_ids):
         trainings = self._trainings(order, training_ids)
         prefix = json.loads(trainings[0]['program_snapshot'])['direction'] + '-' + order.kind
-        return [t for t in self.templates.list_versions('enrollment_order') if t.active and (t.variant == prefix or t.variant.startswith(prefix + '-'))]
+        return [t for t in self.templates.list_versions('enrollment_order') if t.active and self.templates.matches_direction(t, prefix)]
 
     def _review(self, order_id):
         order = self.load(order_id)
@@ -263,6 +269,7 @@ class EnrollmentOrderRepository:
             template = candidates[0]
         if template is None:
             raise OrderError('Добавьте и активируйте шаблон enrollment_order с вариантом dpo-individual, dpo-group, po-individual или po-group в «Настройки → Шаблоны документов». При нескольких вариантах выберите один.')
+        self.templates.require_complete(template.id, context)
         source = self.templates.source(template.id)
         # Mixed periods must be visible per student, never substituted by group dates.
         if any(len({t[key] for t in trainings}) > 1 for key in ('start_date','end_date')):
@@ -298,12 +305,7 @@ class EnrollmentOrderRepository:
             if hashlib.sha256(data).hexdigest() != source.sha256:
                 raise OrderError('Шаблон изменился.')
             result = render_docx(data, review.context)
-            document = Document(BytesIO(result))
-            stamp = document.add_paragraph('ПРОЕКТ ПРИКАЗА — НЕ ЗАРЕГИСТРИРОВАН. Не подтверждает подписание и зачисление.')
-            stamp.runs[0].bold = True
-            document.element.body.insert(0, stamp._p)
-            stream = BytesIO(); document.save(stream)
-            path = publish_docx(stream.getvalue(), self._exports('order-drafts') / ('DRAFT-unregistered-' + uuid4().hex + '.docx'))
+            path = publish_docx(result, self._exports('order-drafts') / ('preview-' + uuid4().hex + '.docx'))
         return path, review
 
     def _assign_number(self, order):

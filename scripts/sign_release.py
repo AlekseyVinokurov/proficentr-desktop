@@ -13,7 +13,7 @@ from proficentr.updates import PUBLIC_KEY, VERSION, version
 
 def main():
     tag = sys.argv[1]
-    if tag != 'v' + VERSION:
+    if '-rc.' in VERSION or tag != 'v' + VERSION:
         raise ValueError('Release tag must match the application version')
     version(tag)
     if tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'] != VERSION:

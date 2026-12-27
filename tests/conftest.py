@@ -28,3 +28,18 @@ def deny_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     monkeypatch.setattr(QNetworkAccessManager, "createRequest", forbidden)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def dispose_qt_windows():
+    """Destroy remaining dialog trees before PySide tears down its Python callbacks."""
+    yield
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app:
+        for widget in app.topLevelWidgets():
+            if widget.parentWidget() is None:
+                widget.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

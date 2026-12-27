@@ -7,7 +7,7 @@ import tempfile
 import time
 
 from PySide6.QtCore import QThread, QTimer, Signal, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton, QTextBrowser, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QProgressBar, QLabel, QMessageBox, QPushButton, QTextBrowser, QVBoxLayout, QWidget
 
 from proficentr import settings, updates, updater
 
@@ -28,6 +28,7 @@ PRIVACY = (
 class Worker(QThread):
     done = Signal(object)
     failed = Signal()
+    progress = Signal(int)
 
     def __init__(self, operation, parent):
         super().__init__(parent)
@@ -41,9 +42,10 @@ class Worker(QThread):
 
 
 class AboutPage(QWidget):
-    def __init__(self, storage):
+    def __init__(self, storage, session=None):
         super().__init__()
         self.storage = storage
+        self.session = session
         self.info = None
         self.worker = None
         self.work = None
@@ -65,6 +67,24 @@ class AboutPage(QWidget):
         self.install.setEnabled(False)
         self.install.clicked.connect(self.install_update)
         layout.addWidget(self.install)
+        self.progress = QProgressBar()
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        self.banner = QWidget(self)
+        row = QHBoxLayout(self.banner)
+        self.notice = QLabel()
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice.setWordWrap(True)
+        row.addWidget(self.notice, 1)
+        self.update_button = QPushButton("Обновить")
+        self.update_button.clicked.connect(self.install_update)
+        row.addWidget(self.update_button)
+        later = QPushButton("Позже")
+        later.clicked.connect(self.banner.hide)
+        row.addWidget(later)
+        self.banner.hide()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._daily)
         label = QLabel("Данные хранятся локально и не загружаются разработчику. Обновления проверяются по подписи.")
         label.setWordWrap(True)
         layout.addWidget(label)
@@ -73,6 +93,7 @@ class AboutPage(QWidget):
         layout.addWidget(policy)
 
     def schedule_check(self):
+        self.timer.start(3600000)
         QTimer.singleShot(1000, self._daily)
 
     def _daily(self):
@@ -90,6 +111,7 @@ class AboutPage(QWidget):
         self.check.setEnabled(False)
         self.install.setEnabled(False)
         self.worker = Worker(operation, self)
+        self.worker.progress.connect(self.progress.setValue)
         self.worker.done.connect(done)
         self.worker.failed.connect(self._failed)
         self.worker.finished.connect(self._finished)
@@ -100,7 +122,9 @@ class AboutPage(QWidget):
     def _finished(self):
         self.window().setEnabled(True)
         self.check.setEnabled(True)
-        self.install.setEnabled(self.info is not None)
+        self.progress.hide()
+        self.install.setEnabled(self.info is not None and (self.session is None or self.session.admin))
+        self.update_button.setEnabled(self.install.isEnabled())
 
     def _failed(self):
         self.window().setEnabled(True)
@@ -113,6 +137,7 @@ class AboutPage(QWidget):
         if self.worker and self.worker.isRunning():
             return
         self.info = None
+        self.banner.hide()
         self.state.setText("Проверка официального GitHub…")
         try:
             stamp = settings.config_file().with_name("update-check.json")
@@ -131,9 +156,15 @@ class AboutPage(QWidget):
         self.info = info
         self.state.setText(f"Доступна версия {info['version']}. Можно отложить установку." if info else "Установлена актуальная версия.")
         self.notes.setPlainText(info["notes"] if info else "")
+        if info:
+            self.notice.setText(f"Версия {info['version']} · " + (info["notes"][:150] or "Доступно обновление"))
+            self.notice.setToolTip("Полный текст в разделе «Настройки → О программе»")
+            if self.session and not self.session.admin:
+                self.update_button.setToolTip("Установить обновление может администратор")
+            self.banner.show()
 
     def install_update(self):
-        if not self.info or (self.worker and self.worker.isRunning()):
+        if not self.session or not self.session.admin or not self.info or (self.worker and self.worker.isRunning()):
             return
         # Check unsaved organization fields before preparing shutdown.
         if not self.window().settings_page.confirm_leave():
@@ -149,16 +180,20 @@ class AboutPage(QWidget):
             return
         self.state.setText("Загрузка и проверка подписи пакета…")
         info, work = self.info, self.work
-        self.window().setEnabled(False)
-        self._run(lambda: updates.prepare_release(info, work), self._prepared)
+        self.banner.hide()
+        self.progress.setValue(0)
+        self.progress.show()
+        self.window().settings_page.tabs.setCurrentWidget(self)
+        self.window()._show_page(self.window().settings_page)
+        self._run(lambda: updates.prepare_release(info, work, progress=self.worker.progress.emit), self._prepared)
 
     def _prepared(self, staged):
         self.window().setEnabled(True)
         try:
-            if not self.window().settings_page.confirm_leave():
+            if QApplication.activeModalWidget() or not self.window().settings_page.confirm_leave():
                 self._failed()
                 return
-            updater.start_helper(staged, self.storage.database_path, self.storage.root)
+            updater.start_helper(staged, self.storage.database_path, self.storage.root, self.session, self.info["version"])
         except Exception:
             self._failed()
             return

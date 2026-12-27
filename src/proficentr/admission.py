@@ -19,24 +19,17 @@ from proficentr.training_repository import TrainingRepository
 from proficentr.organization import TrainingCenterRepository
 from proficentr.students import iso_date
 from proficentr.programs import KINDS
+from proficentr.document_requirements import MIN_HOURS, program_problems, mandatory_rule_problem, MANDATORY_ADMISSION
 
 STATES = {'required':'Требуется', 'not_required':'Не требуется с основанием', 'prepared':'Подготовлен',
           'received':'Получен', 'verified':'Проверен', 'absent':'Отсутствует'}
-SOURCES = {'law':'Законодательство', 'local':'Локальный акт', 'special':'Требование программы'}
+SOURCES = {'law':'Законодательство', 'local':'Локальное требование / условия договора', 'special':'Требование программы'}
 TYPES = {'application':'Заявление', 'consent':'Согласие', 'evidence':'Подтверждающий документ', 'condition':'Условие допуска'}
 BASES = {'unknown':'Не указано', 'contract':'Договор / заключение по инициативе субъекта',
          'law':'Обязанность по закону', 'consent':'Согласие'}
 EDUCATION_BASES = {'':'Не проверено', 'spo':'Имеется СПО', 'vo':'Имеется высшее образование',
     'studying_spo':'Получает СПО (подтверждено справкой)', 'studying_vo':'Получает высшее образование (подтверждено справкой)',
     'ineligible':'Нет подходящего основания допуска к ДПО'}
-MIN_HOURS = {'dpo_upskilling':16, 'dpo_retraining':250}
-
-
-def program_problems(program):
-    minimum = MIN_HOURS.get(program['kind'])
-    if minimum and program['hours'] < minimum:
-        return (f"Программа «{program['full_name']}»: минимум {minimum} академических часов (приказ Минобрнауки № 266).",)
-    return ()
 
 
 class AdmissionError(ValueError):
@@ -125,7 +118,11 @@ class AdmissionRepository:
         return result
 
     def save_rule(self, rule, *, responsible, day, expected_version=0):
+        from proficentr.access import require_admin
+        require_admin(self.connection)
         self._who(responsible,day)
+        if problem := mandatory_rule_problem(rule):
+            raise AdmissionError(problem)
         if not re.fullmatch('[a-z][a-z0-9_]{0,59}',rule.rule_key):
             raise AdmissionError('Ключ требования: латинские буквы, цифры и подчёркивания, до 60 знаков.')
         kinds = {'','dpo','po',*(k for values in KINDS.values() for k in values)}
@@ -138,6 +135,8 @@ class AdmissionRepository:
         if any(not isinstance(getattr(rule,k),str) or len(getattr(rule,k))>2000 for k in
                ('title','reference','condition_tag','scope','template_variant')):
             raise AdmissionError('Поля требования должны быть строками до 2000 знаков.')
+        if rule.rule_key.startswith('corporate_contract_'):
+            raise AdmissionError('Индивидуальные листы определяются составом зарегистрированных корпоративных договоров.')
         if rule.rule_key == 'pd_consent':
             raise AdmissionError('Основное согласие определяется правовым основанием обработки в конкретном приёме.')
         if rule.document_type == 'consent' and (not rule.scope.strip() or rule.required or not rule.sign_required):
@@ -207,11 +206,31 @@ class AdmissionRepository:
     def applicable(self,training_id):
         t = self.trainings.load(training_id); program=json.loads(t.program_snapshot)
         context=self.context(training_id)
-        return self.program_rules(program,t.program_id,pd_basis=context['pd_basis'],pd_scope=context['pd_scope'])
+        rules = self.program_rules(program,t.program_id,pd_basis=context['pd_basis'],pd_scope=context['pd_scope'])
+        rules = [r for r in rules if not r.rule_key.startswith('corporate_contract_')]
+        contracts = self.connection.execute('''SELECT c.id,c.number,c.contract_date
+            FROM contracts c JOIN contract_trainings ct ON ct.contract_id=c.id
+            WHERE ct.training_id=? AND c.state='registered' AND c.customer_type IN ('legal_entity','sole_proprietor')
+            AND EXISTS (SELECT 1 FROM document_templates v WHERE v.id=c.template_id
+                        AND v.variant GLOB 'n03_*' AND v.document_type='contract_legal')
+            ORDER BY c.id''', (training_id,)).fetchall()
+        for key, number, day in contracts:
+            rules.append(AdmissionRule('corporate_contract_' + str(key),
+                'Подписанный индивидуальный лист: договор ' + number + ' от ' + day,
+                source='local', reference='Выбранные общие условия договора, пункты 1.3–1.4; индивидуальный лист подписывают все три стороны',
+                document_type='evidence', sign_required=True, scope='corporate_individual_sheet:' + str(key)))
+        return rules
 
     def program_rules(self,program,program_id=None,*,pd_basis='unknown',pd_scope=''):
         """Единый подбор правил для предварительного перечня и конкретного приёма."""
-        rules=[r for r in self.rules() if r.active and r.program_kind in ('',program['direction'],program['kind'])
+        current = self.rules()
+        for key, (kind, _, _) in MANDATORY_ADMISSION.items():
+            if kind not in (program['direction'], program['kind']):
+                continue
+            rule = next((r for r in current if r.rule_key == key), None)
+            if rule is None or mandatory_rule_problem(rule):
+                raise AdmissionError('Восстановите обязательное федеральное требование: ' + key + '.')
+        rules=[r for r in current if r.active and r.program_kind in ('',program['direction'],program['kind'])
                and (r.program_id is None or r.program_id==program_id)]
         if pd_basis!='unknown':rules.append(AdmissionRule('pd_consent','Отдельное согласие на обработку ПД',source='law',reference='152-ФЗ, статьи 6 и 9; основание указано для этого обучения',
                     required=pd_basis=='consent',document_type='consent',sign_required=True,reusable=True,scope=pd_scope))
@@ -362,6 +381,10 @@ class AdmissionRepository:
                 t=self._editable(training_id,expected_signature)
                 rule=next((r for r in self.applicable(training_id) if r.rule_key==key),None)
                 if rule is None:raise AdmissionError('Требование больше не применяется к обучению.')
+                if key.startswith('corporate_contract_'):
+                    contract_date=self.connection.execute('SELECT contract_date FROM contracts WHERE id=?',(int(key.removeprefix('corporate_contract_')),)).fetchone()[0]
+                    if day<contract_date:
+                        raise AdmissionError('Дата индивидуального листа не может предшествовать общим условиям договора.')
                 if state=='not_required' and not rule.waiver_allowed:raise AdmissionError('Это требование не отменяется вручную: укажите применимые условия или правовое основание.')
                 if rule.document_type=='condition' and (source is not None or document_id is not None):raise AdmissionError('Условие допуска подтверждается отметкой; вложения учитываются отдельным документом.')
                 if state=='verified' and rule.sign_required and not signed and document_id is None:raise AdmissionError('Отдельно подтвердите подписание документа.')
@@ -449,7 +472,7 @@ class AdmissionRepository:
                         raise AdmissionError('Сначала укажите согласие как правовое основание, его реквизиты и область обработки.')
                 if rule.document_type not in ('application','consent'):raise AdmissionError('DOCX формируется только для заявления или отдельного согласия.')
                 template=self.templates.load(template_id)
-                if not template.active or template.document_type!=rule.document_type or template.variant not in (rule.template_variant,rule.template_variant+'-'+json.loads(t.program_snapshot)['direction']):
+                if template.id not in {v.id for v in self.templates.admission_versions(rule, json.loads(t.program_snapshot))}:
                     raise AdmissionError('Выберите активный утверждённый шаблон указанного типа и варианта.')
                 context=empty_context()
                 context['students']=[]
@@ -461,7 +484,10 @@ class AdmissionRepository:
                 p=json.loads(t.program_snapshot)
                 context['program']={('name' if k=='full_name' else k):v for k,v in p.items() if k in ('full_name','direction','kind','hours','code','edition','qualification','grade')}
                 context['training'].update(start_date=t.start_date,end_date=t.end_date,state='Подготовка')
-                context['document'].update(date=day,number='НЕ ПОДПИСАН',is_test=False,is_draft=True)
+                if t.group_id:
+                    group=asdict(self.trainings.load_group(t.group_id))
+                    context['group']={key:group[key] for key in SCHEMA['group']}
+                context['document'].update(date=day,number='________',is_test=False,is_draft=True)
                 c=self.context(training_id)
                 context['admission']={'title':rule.title,'scope':rule.scope,'pd_basis':BASES[c['pd_basis']],
                                       'pd_reference':c['pd_reference'],'pd_scope':c['pd_scope'],'valid_until':valid_until}
@@ -497,6 +523,13 @@ class AdmissionRepository:
             title = self.document(document_id)['title']
             lines.append(f"{title}: {day} · {who} · {STATES.get(state,'Отозвано')} · подписание: {'подтверждено' if signed else 'не подтверждено'} · {note}")
         return lines
+
+    def enrollment_row(self, training_id):
+        item=next((i for i in self.review(training_id).items if i.key=='application'),None)
+        application_date=self.document(item.document_id)['document_date'] if item and item.document_id else ''
+        contracts=self.connection.execute("SELECT c.number,c.contract_date FROM contracts c JOIN contract_trainings t ON t.contract_id=c.id WHERE t.training_id=? AND c.state='registered' ORDER BY c.id",(training_id,)).fetchall()
+        return {'application_date':application_date,
+                'enrollment_contract_basis':'; '.join('Договор № '+number+' от '+day for number,day in contracts)}
 
     def enrollment_problems(self,training_ids):
         return [problem for key in training_ids for problem in self.review(key).problems]

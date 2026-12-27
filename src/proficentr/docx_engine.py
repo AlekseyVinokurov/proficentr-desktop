@@ -372,14 +372,9 @@ def generate_document(version, data, destination):
     source = read_docx(version.path)
     if hashlib.sha256(source).hexdigest() != version.sha256:
         raise DocxError("SHA-256 шаблона не совпадает с реестром. Используйте сохранённую исходную версию.")
-    def value_at(value, keys):
-        if not keys:return value
-        if type(value) is list:return [value_at(row,keys) for row in value]
-        return value_at(value.get(keys[0]),keys[1:]) if type(value) is dict else None
-    def missing(value):
-        if type(value) is list:return not value or any(missing(item) for item in value)
-        return value is None or value==''
-    for variable in getattr(version, 'required_variables', ()):
-        if missing(value_at(data,variable.split('.'))):
-            raise DocxError('Заполните обязательное поле шаблона: ' + variable + '. Дополнительные сведения доступны в библиотеке рабочих шаблонов.')
+    from proficentr.document_requirements import template_requirements, missing_requirements
+    missing = missing_requirements(template_requirements(data, getattr(version, 'required_variables', ())))
+    if missing:
+        raise DocxError('Заполните обязательные поля шаблона: ' + ', '.join(item.key for item in missing) +
+                        '. Дополнительные сведения доступны в библиотеке рабочих шаблонов.')
     return publish_docx(render_docx(source, data), destination)

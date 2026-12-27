@@ -118,3 +118,24 @@ def test_navigation_preserves_frdo_selection_and_rechecks(context):
     assert page.edit_button.isEnabled()
     assert page.records[selected].signature==r.frdo.review(selected).signature
     window.close()
+
+
+def test_issued_document_opens_its_frdo_record(context, app):
+    r, _ = context
+    window = MainWindow(r.db.path, r.storage, r.db)
+    window.show()
+    window.dashboard.issuance.click()
+    issued = window.issued_documents_page
+    assert not issued.frdo_button.isEnabled()
+    issued.table.selectRow(0)
+    page = window.frdo_preparation_page
+    page.kind.setCurrentIndex(page.kind.findData("po"))
+    page.start.setDate(date(2020, 1, 1))
+    issued.frdo_button.click()
+    app.processEvents()
+    assert page.isVisible()
+    assert page.kind.currentData() == r.document.direction
+    assert page.start.date().toString("yyyy-MM-dd") == r.document.document_date
+    assert page.end.date() == page.start.date()
+    assert [row.document_id for row in page.selected_records()] == [r.document.id]
+    window.close()

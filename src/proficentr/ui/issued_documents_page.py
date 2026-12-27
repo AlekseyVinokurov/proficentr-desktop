@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import Qt, Signal, QTimer, QSignalBlocker
 from PySide6.QtWidgets import (QAbstractItemView,QCheckBox,QComboBox,QDialog,QFileDialog,QFormLayout,
     QHBoxLayout,QLabel,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QTableWidgetItem,QVBoxLayout,QWidget)
 from proficentr.document_delivery import DeliveryRepository
@@ -13,6 +13,8 @@ from proficentr.issued_documents import KINDS, STATES, METHODS, TransferEvent
 from proficentr.ui.groups_page import make_table,fill_table,selected_id
 from proficentr.ui.templates_page import open_local_docx
 from proficentr.ui.training_dialogs import confirm
+from proficentr.ui.issuance_evidence_dialogs import EducationConfirmationDialog, SupplementsDialog
+from proficentr.ui.document_requirements_dialog import DocumentRequirementsDialog
 
 ERRORS=(ValueError,OSError,sqlite3.Error)
 
@@ -74,7 +76,19 @@ class IssueBatchDialog(QDialog):
         layout.addLayout(actions)
         more=QHBoxLayout();templates=QPushButton('Настройки шаблонов');templates.clicked.connect(self.open_templates);more.addWidget(templates)
         close=QPushButton('Закрыть');close.clicked.connect(self.reject);more.addWidget(close);layout.addLayout(more)
+        evidence=QPushButton('Подтвердить полученное СПО/ВО для выбранной строки')
+        evidence.clicked.connect(self.confirm_education);more.addWidget(evidence)
         self._saved=self.fingerprint()
+
+    def confirm_education(self):
+        row=self.table.currentRow()
+        if row<0:
+            QMessageBox.information(self,'Образование','Выберите строку выпускного документа.');return
+        document=self.documents[row]
+        if document.direction!='dpo' or all(item.complete for item in self.repository.requirements.review(document)):
+            QMessageBox.information(self,'Образование','Для этой строки дополнительное подтверждение СПО/ВО не требуется.');return
+        if EducationConfirmationDialog(self.repository.requirements,document.training_id,self).exec()==QDialog.DialogCode.Accepted:
+            self.changed();self.status(row,'Образование подтверждено. Проверьте дату и подготовьте новый проект.')
 
     def fingerprint(self):
         return tuple((self.table.cellWidget(i,0).isChecked(),*[self.table.item(i,j).text() for j in (3,4,5,6)],self.table.cellWidget(i,7).currentData()) for i in range(len(self.documents)))
@@ -242,6 +256,7 @@ class DeliveryHistoryDialog(QDialog):
 
 class IssuedDocumentsPage(QWidget):
     templates_requested=Signal()
+    workflow_requested=Signal(str,int)
 
     def __init__(self, repository=None):
         super().__init__();self.repository=repository;self.delivery=DeliveryRepository(repository) if repository else None
@@ -253,12 +268,21 @@ class IssuedDocumentsPage(QWidget):
         for widget in (self.kind,self.year,self.state):filters.addWidget(widget)
         layout.addLayout(filters)
         actions=QHBoxLayout()
-        self.add_button=QPushButton('Завершённые без документов / оформление');self.add_button.clicked.connect(lambda:self.open_training())
+        self.add_button=QPushButton('Оформить после завершения');self.add_button.clicked.connect(lambda:self.open_training())
         self.open_button=QPushButton('Реквизиты / черновик');self.open_button.clicked.connect(self.open_selected)
         self.copy_button=QPushButton('Копия DOCX');self.copy_button.clicked.connect(self.open_copy)
         self.delivery_button=QPushButton('Передача и подтверждения');self.delivery_button.clicked.connect(self.open_delivery)
-        for b in (self.add_button,self.open_button,self.copy_button,self.delivery_button):actions.addWidget(b)
+        for b in (self.add_button, self.open_button, self.copy_button):
+            actions.addWidget(b)
+        self.frdo_button = QPushButton("Подготовить ФРДО")
+        self.frdo_button.clicked.connect(self.open_frdo)
+        actions.addWidget(self.frdo_button)
         layout.addLayout(actions)
+        requirements_row=QHBoxLayout()
+        requirements_row.addWidget(self.delivery_button)
+        self.requirements_button=QPushButton('Комплект документов');self.requirements_button.clicked.connect(self.open_requirements)
+        self.supplements_button=QPushButton('Приложения');self.supplements_button.clicked.connect(self.open_supplements)
+        requirements_row.addWidget(self.requirements_button);requirements_row.addWidget(self.supplements_button);layout.addLayout(requirements_row)
         self.table=make_table(('ФИО','Вид','Номер','Дата','Программа','Оформление','Передача оригинала','Электронная копия'));layout.addWidget(self.table)
         self.table.itemSelectionChanged.connect(self.selection_changed);self.table.cellDoubleClicked.connect(lambda:self.open_selected())
         export=QHBoxLayout();self.start=QLineEdit(f'{date.today().year}-01-01');self.end=QLineEdit(date.today().isoformat())
@@ -273,6 +297,12 @@ class IssuedDocumentsPage(QWidget):
             try:repository.recover_unregistered();self.delivery.recover_unregistered()
             except ERRORS:self.status.setText('Не удалось проверить непривязанные файлы. Повторите после восстановления доступа к хранилищу.')
         self.refresh()
+
+    def clear_filters(self):
+        with QSignalBlocker(self.kind), QSignalBlocker(self.state), QSignalBlocker(self.year):
+            self.kind.setCurrentIndex(0)
+            self.state.setCurrentIndex(0)
+            self.year.clear()
 
     def showEvent(self,event):super().showEvent(event);self.refresh()
 
@@ -291,7 +321,35 @@ class IssuedDocumentsPage(QWidget):
     def selection_changed(self):
         key=selected_id(self.table);item=self.table.item(self.table.currentRow(),5) if key else None
         self.open_button.setEnabled(key is not None)
+        self.requirements_button.setEnabled(key is not None)
+        document=self.repository.load(key) if key is not None else None
+        self.frdo_button.setEnabled(bool(document and document.state == "registered"))
+        self.supplements_button.setEnabled(bool(document and document.state=='registered' and document.kind in ('dpo_retraining_diploma','po_profession_certificate')))
         for b in (self.copy_button,self.delivery_button):b.setEnabled(bool(item and item.text()==STATES['registered']))
+
+    def open_frdo(self):
+        key = selected_id(self.table)
+        if key is None:
+            return
+        try:
+            self.workflow_requested.emit("frdo", self.repository.load(key).training_id)
+        except ERRORS as error:
+            warn(self, error)
+
+    def open_requirements(self):
+        key=selected_id(self.table)
+        if key is not None:
+            try:
+                document=self.repository.load(key)
+                DocumentRequirementsDialog(self.repository.connection,self.repository.storage,document.training_id,self,
+                    on_action=self.workflow_requested.emit).exec()
+            except ERRORS as error:warn(self,error)
+
+    def open_supplements(self):
+        key=selected_id(self.table)
+        if key is not None:
+            try:SupplementsDialog(self.repository,key,self).exec()
+            except ERRORS as error:warn(self,error)
 
     def open_training(self,*,training_ids=None,group_id=None):
         try:

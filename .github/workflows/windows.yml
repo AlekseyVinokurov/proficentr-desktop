@@ -17,7 +17,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 65
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -54,7 +54,9 @@ jobs:
       - name: Тесты
         run: python -m pytest -q
       - name: Сборка onedir
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name Proficentr --paths src --add-data "src/proficentr/resources;proficentr/resources" run_proficentr.py
+        run: |
+          $qm = python -c 'from PySide6.QtCore import QLibraryInfo; print(QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))'
+          python -m PyInstaller --add-data "$qm/qtbase_ru.qm;PySide6/translations" --noconfirm --clean --onedir --windowed --name Proficentr --paths src --add-data "src/proficentr/resources;proficentr/resources" run_proficentr.py
       - name: Сборка отдельного небольшого helper без Qt
         run: |
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name ProficentrUpdater --paths src run_updater.py
@@ -64,8 +66,9 @@ jobs:
         run: |
           $exe = Join-Path $PWD 'dist/Proficentr/Proficentr.exe'
           if (!(Test-Path $exe)) { throw 'Proficentr.exe не найден' }
-          $env:PROFICENTR_DATA_DIR = Join-Path $env:RUNNER_TEMP 'proficentr-smoke'
-          for ($i = 0; $i -lt 2; $i++) {
+          $env:PROFICENTR_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Внешнее хранилище RC'
+          foreach ($scale in @("1", "1.25", "1.5")) {
+            $env:QT_SCALE_FACTOR = $scale
             $process = Start-Process $exe -ArgumentList '--smoke-test' -PassThru
             if (!$process.WaitForExit(30000)) {
               $process.Kill()
@@ -80,13 +83,31 @@ jobs:
         shell: pwsh
         run: |
           $version = python -c 'from proficentr.updates import VERSION; print(VERSION)'
+          if (Get-ChildItem dist/Proficentr -Recurse -File | Where-Object {
+            $_.Extension -in '.sqlite3','.db','.pem','.key','.xlsx','.pdf' -or
+            ($_.Extension -eq '.docx' -and $_.FullName -notmatch 'working_templates|default.docx') -or
+            $_.Name -match '^settings.json$|fixture_helper'
+          }) { throw 'Обнаружены посторонние данные в сборке' }
           Compress-Archive -Path dist/Proficentr -DestinationPath "dist/Proficentr-$version-Windows.zip"
       - name: Проверка обновления собранного EXE в Windows
         run: python scripts/windows_update_smoke.py
+      - name: Контрольная сумма и имя кандидата
+        shell: pwsh
+        run: |
+          $version = python -c 'from proficentr.updates import VERSION; print(VERSION)'
+          $zip = Get-Item "dist/Proficentr-$version-Windows.zip"
+          if ($version -match '-rc\.') {
+            $zip = Rename-Item $zip.FullName "Proficentr-Desktop-$version-Windows-x64.zip" -PassThru
+          }
+          $digest = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower()
+          "$digest  $($zip.Name)" | Set-Content "$($zip.FullName).sha256" -Encoding ascii
+          Write-Output "$digest  $($zip.Name)"
       - name: Загрузка ZIP (не пользовательский релиз)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Proficentr-Desktop-Windows
-          path: dist/Proficentr-*-Windows.zip
+          path: |
+            dist/Proficentr-*.zip
+            dist/Proficentr-*.zip.sha256
           if-no-files-found: error
           retention-days: 14

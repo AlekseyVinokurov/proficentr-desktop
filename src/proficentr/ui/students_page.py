@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QAbstractItemView, QCheckBox, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -32,6 +32,9 @@ class StudentsPage(QWidget):
         self.open_button.clicked.connect(self.open_selected)
         buttons.addWidget(self.add_button)
         buttons.addWidget(self.open_button)
+        self.no_contacts = QCheckBox("Без телефона и почты")
+        self.no_contacts.toggled.connect(lambda: self.refresh())
+        buttons.addWidget(self.no_contacts)
         buttons.addStretch()
         layout.addLayout(buttons)
         self.table = QTableWidget(0, 4)
@@ -54,6 +57,14 @@ class StudentsPage(QWidget):
         self.setEnabled(repository is not None)
         self.refresh()
 
+    def show_missing_contacts(self):
+        self.search.clear()
+        self.timer.stop()
+        if self.no_contacts.isChecked():
+            self.refresh()
+        else:
+            self.no_contacts.setChecked(True)
+
     def refresh(self, select_id=None):
         try:
             rows = self.repository.search(self.search.text()) if self.repository else []
@@ -62,6 +73,8 @@ class StudentsPage(QWidget):
             self.table.setRowCount(0)
             return
         self.table.setRowCount(0)
+        if self.no_contacts.isChecked():
+            rows = [student for student in rows if not student.phone and not student.email]
         self.table.setRowCount(len(rows))
         self.open_button.setEnabled(False)
         for row, student in enumerate(rows):
@@ -86,6 +99,7 @@ class StudentsPage(QWidget):
                 dialog.exec()
                 if dialog.saved_student is not None:
                     # Новая карточка видна даже если не подходит под прежний фильтр.
+                    self.no_contacts.setChecked(False)
                     self.search.clear()
                     self.timer.stop()
                     self.refresh(dialog.saved_student.id)

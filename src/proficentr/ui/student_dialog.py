@@ -131,8 +131,12 @@ class StudentDialog(QDialog):
     def save(self):
         student = self.values()
         try:
+            from proficentr.ui.security import correction_reason
+            reason = correction_reason(self, self.repository, student.id is not None)
+            if reason is None:
+                return False
             try:
-                saved = self.repository.save(student)
+                saved = self.repository.save(student, reason=reason)
             except DuplicateStudentError as error:
                 dialog = DuplicateDialog(error.matches, self)
                 if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -143,7 +147,7 @@ class StudentDialog(QDialog):
                     return False
                 if not dialog.create_separate:
                     return False
-                saved = self.repository.save(student, allow_duplicates=True)
+                saved = self.repository.save(student, allow_duplicates=True, reason=reason)
         except (ValueError, StudentRepositoryError) as error:
             QMessageBox.warning(self, "Карточка не сохранена", str(error))
             return False

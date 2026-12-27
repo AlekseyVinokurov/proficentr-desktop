@@ -33,12 +33,35 @@ def program_combo(repository, current_id=None):
     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
     combo.addItem("Выберите активную программу", None)
     programs = repository.programs.search()
+    if repository.programs.managed:
+        programs = [p for p in programs if repository.programs.revision(p.id)[1] == "approved"]
     if current_id is not None and not any(program.id == current_id for program in programs):
         programs.append(repository.programs.load(current_id))
     for program in programs:
-        combo.addItem(f"{program.full_name} · {DIRECTIONS[program.direction]} · {KINDS[program.direction][program.kind]} · {program.hours} ч · {program.code} · ред. {program.edition}" + (" · архивная" if not program.active else ""), program.id)
+        prefix = f"№ {program.id} · " if repository.programs.managed else ""
+        combo.addItem(f"{prefix}{program.full_name} · {DIRECTIONS[program.direction]} · {KINDS[program.direction][program.kind]} · {program.hours} ч · {program.code} · ред. {program.edition}" + (" · архивная" if not program.active else ""), program.id)
     combo.setCurrentIndex(max(0, combo.findData(current_id)))
     return combo
+
+
+def filter_dates(dialog, repository):
+    if not repository.programs.managed:
+        return
+    combo = dialog.program
+    periods = {key: (start, end) for key, start, end in repository.connection.execute(
+        "SELECT id,effective,expires FROM program_revisions WHERE state='approved' AND archived=0")}
+    def refresh(day):
+        for index in range(1, combo.count()):
+            key = combo.itemData(index)
+            start, end = periods.get(key, ("", ""))
+            valid = key == dialog.original.program_id or (len(day) == 10 and start <= day and (not end or day <= end))
+            combo.model().item(index).setEnabled(valid)
+            if not valid and combo.currentIndex() == index:
+                combo.setCurrentIndex(0)
+        combo.setItemText(0, "Выберите программу на дату начала" if day else "Сначала заполните дату начала")
+    field = dialog.fields["start_date"]
+    field.textChanged.connect(refresh)
+    refresh(field.text())
 
 
 class DraftDialog(QDialog):
@@ -99,6 +122,7 @@ class GroupDialog(DraftDialog):
         note = QLabel("Даты группы используются по умолчанию при добавлении слушателей. Изменение дат группы сохраняет даты уже созданных обучений.")
         note.setWordWrap(True)
         layout.addWidget(note)
+        filter_dates(self, repository)
         self.add_buttons(layout)
         self._initial_state = self._state()
 
@@ -108,10 +132,14 @@ class GroupDialog(DraftDialog):
     def save(self):
         try:
             group = replace(self.original, **self._state())
+            from proficentr.ui.security import correction_reason
+            reason = correction_reason(self, self.repository, group.id is not None)
+            if reason is None:
+                return False
             change_program = allow_overlap = False
             while True:
                 try:
-                    saved = self.repository.save_group(group, change_program=change_program, allow_overlap=allow_overlap)
+                    saved = self.repository.save_group(group, reason=reason, change_program=change_program, allow_overlap=allow_overlap)
                     break
                 except ProgramChangeRequired as error:
                     if not confirm(self, "Изменение программы группы", str(error)):
@@ -228,6 +256,7 @@ class TrainingDialog(DraftDialog):
         form.addRow(self.snapshot_label)
         layout.addLayout(form)
         self.update_student_label()
+        filter_dates(self, repository)
         self.add_buttons(layout)
         self._initial_state = self._state()
         self.admission_button = QPushButton("Сохранить и открыть приём на обучение")
@@ -266,18 +295,22 @@ class TrainingDialog(DraftDialog):
     def save(self):
         state = self._state()
         refresh = state.pop("refresh_snapshot")
+        from proficentr.ui.security import correction_reason
         training = replace(self.original, **state)
+        reason = correction_reason(self, self.repository, training.id is not None)
+        if reason is None:
+            return False
         if self.original.id and (refresh or training.program_id != self.original.program_id):
             if not confirm(self, "Снимок программы", "Обновить сохранённый снимок программы для этой подготовительной записи?"):
                 return False
             refresh = True
         try:
             try:
-                saved = self.repository.save(training, refresh_snapshot=refresh)
+                saved = self.repository.save(training, reason=reason, refresh_snapshot=refresh)
             except OverlappingTrainingError as error:
                 if not confirm(self, "Пересечение дат", str(error)):
                     return False
-                saved = self.repository.save(training, refresh_snapshot=refresh, allow_overlap=True)
+                saved = self.repository.save(training, reason=reason, refresh_snapshot=refresh, allow_overlap=True)
         except ERRORS as error:
             QMessageBox.warning(self, "Обучение не сохранено", str(error))
             return False

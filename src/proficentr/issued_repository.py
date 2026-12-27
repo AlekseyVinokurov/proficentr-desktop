@@ -9,7 +9,6 @@ import re
 import sqlite3
 from uuid import uuid4
 
-from docx import Document
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from proficentr.completion_repository import CompletionRepository
@@ -20,6 +19,8 @@ from proficentr.docx_engine import generate_document, publish_docx, read_docx, r
 from proficentr.document_templates import TemplateRepository
 from proficentr.issued_documents import IssuedDocument, IssuanceError, KINDS, PREFIXES, document_kind
 from proficentr.students import iso_date
+from proficentr.issuance_requirements import IssuanceRequirements
+from proficentr.document_requirements import missing_requirements
 
 FIELDS = tuple(IssuedDocument.__dataclass_fields__)
 DATA_FIELDS = tuple(k for k in FIELDS if k not in ('id','state','number','number_key','blank_key','document_path','document_sha256','snapshot','created_at','registered_at','revision'))
@@ -38,6 +39,7 @@ class IssuedDocumentRepository:
         self.connection = connection; self.storage = storage
         self.completions = CompletionRepository(connection,storage)
         self.templates = TemplateRepository(connection,storage)
+        self.requirements = IssuanceRequirements(connection)
 
     @contextmanager
     def transaction(self):
@@ -86,7 +88,7 @@ class IssuedDocumentRepository:
         context['students']=[dict(student)]
         context['training'].update(start_date=student['start_date'],end_date=student['end_date'],state='Завершён')
         context['completion'].update(date=fact[2],basis=student['completion_basis'])
-        context['protocol'].update(number=basis['number'],date=basis['date'],attestation_date=basis['attestation_date'],kind=basis['kind'])
+        context['protocol'].update(number=basis['number'],date=basis['date'],attestation_date=basis['attestation_date'],kind=basis['kind'],chair=protocol.chair,members=protocol.members)
         return values,context,{'completion':list(fact),'completion_order':asdict(order),'entry':entry,'training':snapshot['trainings'][index]}
 
     def save(self, document):
@@ -135,20 +137,29 @@ class IssuedDocumentRepository:
 
     def suitable_templates(self, document): return [t for t in self.templates.list_versions(document.kind) if t.active]
 
-    def _review(self, key):
+    def draft_context(self, key):
         d=self.load(key)
-        if d.state!='draft' or self.registered_for(d.training_id): raise IssuanceError('Для завершённого обучения уже есть основной документ либо выбран не черновик.')
+        if d.state!='draft':
+            raise IssuanceError('Выберите черновик выпускного документа.')
         values,context,basis=self._source(d.training_id,verify=True)
-        if any(getattr(d,k)!=v for k,v in values.items()): raise IssuanceError('Реквизиты черновика не соответствуют историческому завершению.')
-        versions=self.suitable_templates(d); t=next((t for t in versions if t.id==d.template_id),None)
-        if t is None and d.template_id is None and len(versions)==1: t=versions[0]
-        if t is None: raise IssuanceError('Загрузите и активируйте форму '+d.kind+' через «Настройки → Шаблоны документов». При нескольких вариантах выберите один.')
-        self.templates.source(t.id)
-        context['issued'].update(kind=KINDS[d.kind],number='ПРОЕКТ — НЕ ЗАРЕГИСТРИРОВАН',date=d.document_date,blank_series=d.blank_series,blank_number=d.blank_number,
+        if any(getattr(d,k)!=v for k,v in values.items()):
+            raise IssuanceError('Реквизиты черновика не соответствуют историческому завершению.')
+        basis['issuance_requirements']=self.requirements.snapshot(d)
+        context['issued'].update(kind=KINDS[d.kind],number='________',date=d.document_date,blank_series=d.blank_series,blank_number=d.blank_number,
             completion_date=d.completion_date,completion_order_number=d.completion_order_number,completion_order_date=d.completion_order_date,
             qualification=d.qualification,qualification_grade=d.qualification_grade)
         context['document'].update(number=context['issued']['number'],date=d.document_date,is_draft=True,is_test=False)
         context=validate_context(self.templates.complete_context(context))
+        return context,basis
+
+    def _review(self, key):
+        d=self.load(key)
+        if d.state!='draft' or self.registered_for(d.training_id): raise IssuanceError('Для завершённого обучения уже есть основной документ либо выбран не черновик.')
+        context,basis=self.draft_context(key)
+        versions=self.suitable_templates(d); t=next((t for t in versions if t.id==d.template_id),None)
+        if t is None and d.template_id is None and len(versions)==1: t=versions[0]
+        if t is None: raise IssuanceError('Выберите активную выпускную форму соответствующего типа в настройках шаблонов.')
+        self.templates.require_complete(t.id,context)
         signature=hashlib.sha256(encoded({'draft':asdict(d),'context':context,'basis':basis,'template':asdict(t)}).encode()).hexdigest()
         return IssueReview(signature,t.id,context,basis)
 
@@ -159,10 +170,8 @@ class IssuedDocumentRepository:
         with self.transaction():
             review=self._review(key); source=self.templates.source(review.template_id); data=read_docx(source.path)
             if hashlib.sha256(data).hexdigest()!=source.sha256: raise IssuanceError('Шаблон изменился.')
-            doc=Document(BytesIO(render_docx(data,review.context)))
-            stamp=doc.add_paragraph('ПРОЕКТ ВЫПУСКНОГО ДОКУМЕНТА — НЕ ЗАРЕГИСТРИРОВАН.');doc.element.body.insert(0,stamp._p)
-            stream=BytesIO();doc.save(stream)
-            path=publish_docx(stream.getvalue(),self._exports('issued-drafts')/('DRAFT-'+uuid4().hex+'.docx'))
+            result=render_docx(data,review.context)
+            path=publish_docx(result,self._exports('issued-drafts')/('preview-'+uuid4().hex+'.docx'))
         return path,review
 
     def _advance(self, kind, year, value):
@@ -189,7 +198,13 @@ class IssuedDocumentRepository:
             with self.transaction():
                 review=self._review(key)
                 if signature!=review.signature: raise IssuanceError('Черновик или шаблон изменился. Проверьте новый проект.')
-                d=self.load(key);number=self._assign_number(d)
+                d=self.load(key)
+                pending=missing_requirements(self.requirements.review(d))
+                if pending:
+                    raise IssuanceError('Выдача невозможна: ' + ' '.join(item.next_action for item in pending))
+                if iso_date(d.document_date,'Дата выдачи')>date.today():
+                    raise IssuanceError('Дата фактической выдачи не может быть в будущем.')
+                number=self._assign_number(d)
                 blank_key=encoded([number_key(d.blank_series),number_key(d.blank_number)]) if d.blank_number else None
                 if blank_key and self.connection.execute("SELECT 1 FROM issued_documents WHERE kind=? AND blank_key=? AND state='registered'",(d.kind,blank_key)).fetchone(): raise IssuanceError('Реквизиты физического бланка уже использованы для этого вида документа.')
                 review.context['issued']['number']=number;review.context['document'].update(number=number,is_draft=False)
@@ -273,9 +288,10 @@ class IssuedDocumentRepository:
         count = 0
         with self.transaction():
             references = {row[0] for row in self.connection.execute("SELECT document_path FROM issued_documents WHERE document_path != ''")}
+            references.update(row[0] for row in self.connection.execute('SELECT document_path FROM issued_document_supplements'))
             self._check_path(self.storage.root / 'documents')
             for path in (self.storage.root / 'documents').glob('[0-9][0-9][0-9][0-9]/[0-9][0-9]/issued/*'):
-                if not (re.fullmatch(r'issued-[a-f0-9]{32}\.docx',path.name) or re.fullmatch(r'\.docx-.*\.tmp',path.name)): continue
+                if not (re.fullmatch(r'(?:issued|supplement)-[a-f0-9]{32}\.docx',path.name) or re.fullmatch(r'\.docx-.*\.tmp',path.name)): continue
                 self._check_path(path)
                 if path.relative_to(self.storage.root).as_posix() not in references: self._quarantine(path); count += 1
         return count

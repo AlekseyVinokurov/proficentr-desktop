@@ -2,14 +2,12 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date
-from io import BytesIO
 import hashlib
 import json
 import re
 import sqlite3
 from uuid import uuid4
 
-from docx import Document
 from docxtpl import DocxTemplate
 from jinja2 import nodes
 from proficentr.attestation_repository import AttestationRepository
@@ -185,7 +183,9 @@ class CompletionRepository:
                 completion_basis=f"{basis['kind']}: протокол {basis['number']} от {basis['date']}",
                 protocol_number=basis['number'],protocol_date=basis['date'],attestation_date=basis['attestation_date'],
                 attestation_result=RESULTS[outcome['result']],grade=outcome['grade'],qualification=outcome['qualification'],
-                qualification_grade=outcome['qualification_grade'],attestation_note=outcome['note'])
+                qualification_grade=outcome['qualification_grade'],attestation_note=outcome['note'],
+                theory_result=outcome.get('theory_result',''),practical_result=outcome.get('practical_result',''),
+                assessment_components_recorded=bool(outcome.get('theory_result') or outcome.get('practical_result')))
             students.append(student)
         context['students'] = students
         if len(students) == 1:
@@ -205,12 +205,12 @@ class CompletionRepository:
             basis = json.loads(entries[0].basis_snapshot)
             context['protocol'].update(number=basis['number'],date=basis['date'],attestation_date=basis['attestation_date'],kind=basis['kind'])
         context['order'].update(kind=order.kind,student_count=len(students))
-        context['document'].update(number='ПРОЕКТ — НЕ ЗАРЕГИСТРИРОВАН',date=order.order_date,is_draft=True,is_test=False)
+        context['document'].update(number='________',date=order.order_date,is_draft=True,is_test=False)
         return validate_context(self.templates.complete_context(context))
 
     def suitable_templates(self, order):
         variant = order.direction + '-' + order.kind
-        return [t for t in self.templates.list_versions('completion_order') if t.active and t.variant == variant]
+        return [t for t in self.templates.list_versions('completion_order') if t.active and (t.variant == variant or (t.variant.startswith('n03_') and self.templates.matches_direction(t, order.direction)))]
 
     def _review(self, order_id):
         order = self.load(order_id)
@@ -224,6 +224,7 @@ class CompletionRepository:
             template = candidates[0]
         if template is None:
             raise CompletionError('Добавьте и активируйте шаблон completion_order с вариантом ' + order.direction + '-' + order.kind + ' в «Настройки → Шаблоны документов».')
+        self.templates.require_complete(template.id, context)
         source = self.templates.source(template.id)
         if len({e.completion_date for e in entries}) > 1:
             dates = set()
@@ -249,11 +250,8 @@ class CompletionRepository:
             review = self._review(order_id)
             source = self.templates.source(review.template_id); data = read_docx(source.path)
             if hashlib.sha256(data).hexdigest() != source.sha256: raise CompletionError('Шаблон изменился.')
-            document = Document(BytesIO(render_docx(data,review.context)))
-            stamp = document.add_paragraph('ПРОЕКТ ПРИКАЗА О ЗАВЕРШЕНИИ — НЕ ЗАРЕГИСТРИРОВАН. Не завершает обучение.')
-            document.element.body.insert(0,stamp._p)
-            stream = BytesIO(); document.save(stream)
-            path = publish_docx(stream.getvalue(),self._exports('completion-drafts') / ('DRAFT-' + uuid4().hex + '.docx'))
+            result = render_docx(data,review.context)
+            path = publish_docx(result,self._exports('completion-drafts') / ('preview-' + uuid4().hex + '.docx'))
         return path,review
 
     def _advance(self, year, value):

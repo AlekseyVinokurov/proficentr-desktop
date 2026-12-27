@@ -30,7 +30,8 @@ def test_window_navigation(tmp_path):
 
 def test_entrypoint_twice(tmp_path):
     env = {**os.environ, "PROFICENTR_DATA_DIR": str(tmp_path)}
-    for _ in range(2):
+    for scale in ("1", "1.25", "1.5"):
+        env["QT_SCALE_FACTOR"] = scale
         result = subprocess.run(
             [sys.executable, "-m", "proficentr", "--smoke-test"],
             env=env, capture_output=True, text=True, timeout=30,

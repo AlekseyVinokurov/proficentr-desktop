@@ -10,13 +10,13 @@ from openpyxl.utils import get_column_letter, column_index_from_string
 
 from proficentr.frdo_profiles import PROFILES
 from proficentr.frdo_templates import FrdoError, FrdoTemplateRepository, inspect_template
-from proficentr.frdo_validation import FIELDS, PreExportValidator, ValidationIssue
-from proficentr.issued_documents import KINDS
+from proficentr.frdo_validation import FIELDS, PreExportValidator, ValidationIssue, export_filename
+from proficentr.issued_documents import KINDS, document_kind
 from proficentr.issued_repository import IssuedDocumentRepository
 from proficentr.program_repository import ProgramRepository
 from proficentr.programs import DIRECTIONS
 from proficentr.student_repository import StudentRepository
-from proficentr.students import iso_date
+from proficentr.students import is_adult, iso_date
 
 PROGRAM_TYPES = {
     'dpo_upskilling': 'Повышение квалификации',
@@ -118,6 +118,7 @@ class PreparedRecord:
     signature: str
     cells: tuple[tuple[str, str], ...]
     issues: tuple[ValidationIssue, ...]
+    issuer_problem: str = ""
 
     @property
     def ready(self):
@@ -135,6 +136,17 @@ class PreparedRecord:
         # Имена полей и причины, без технических букв Excel.
         return [f'{self.full_name} — {issue.field}: {issue.reason}' +
                 (f'. Варианты: {", ".join(issue.suggestions)}' if issue.suggestions else '') for issue in self.issues]
+
+
+def issuer_identifiers(snapshot, year: int) -> tuple[str, str]:
+    center = snapshot["context"]["center"]
+    ogrn, kpp = center.get("ogrn", ""), center.get("kpp", "")
+    try:
+        export_filename(ogrn, kpp, year, 1)
+    except ValueError:
+        raise FrdoError("В исторических реквизитах организации нужны ОГРН (13 цифр) и КПП (9 цифр). "
+                        "Проверьте выпускной документ. Изменение текущей карточки центра не исправит снимок.") from None
+    return ogrn, kpp
 
 
 class FrdoPreparationRepository:
@@ -161,8 +173,13 @@ class FrdoPreparationRepository:
                 raise FrdoError('Историческое обучение не соответствует документу.')
             student = self.students.load(training['student_id'])
             # Читаем именно снимок внутри зарегистрированного документа, не текущую программу.
-            json.loads(training['program_snapshot'])
+            program = json.loads(training['program_snapshot'])
+            if (program["direction"] != document.direction or program["kind"] != document.program_kind
+                    or document_kind(document.direction, document.program_kind) != document.kind):
+                raise FrdoError("Вид программы не соответствует выпускному документу. Проверьте основание выдачи.")
             return document, snapshot, student, self.details(document.training_id)
+        except FrdoError:
+            raise
         except (KeyError, TypeError, ValueError) as error:
             raise FrdoError('Не удалось прочитать исторические сведения выпускного документа.') from error
 
@@ -177,12 +194,23 @@ class FrdoPreparationRepository:
         except (KeyError, TypeError, ValueError) as error:
             raise FrdoError('Неполные исторические сведения документа; требуется проверка основания выдачи.') from error
         result = PreExportValidator(structure).validate(document.full_name, values, today=today)
+        issuer_problem = ""
+        try:
+            issuer_identifiers(snapshot, int(document.document_date[:4]))
+        except FrdoError as error:
+            issuer_problem = str(error)
+        birth = FIELDS[document.direction]["birth"]
+        if student.birth_date and not any(issue.column == birth for issue in result.issues):
+            start = iso_date(snapshot["basis"]["training"]["start_date"], "Дата начала обучения")
+            if not is_adult(iso_date(student.birth_date, "Дата рождения"), start):
+                result.issues.append(ValidationIssue(document.full_name, birth, "Дата рождения", student.birth_date,
+                    "на начало обучения нет 18 лет. Проверьте дату в карточке слушателя и основание зачисления"))
         signature = sha256(encoded({'document': asdict(document), 'student': asdict(student),
                                     'details': asdict(details), 'template': asdict(template),
                                     'program_card': asdict(self.programs.load(snapshot['basis']['training']['program_id']))}).encode()).hexdigest()
         return PreparedRecord(document.id, document.training_id, student.id, document.direction, document.full_name,
                               document.program_name, document.number, document.document_date, template.id, template.sha256,
-                              signature, tuple(result.values.items()), tuple(result.issues))
+                              signature, tuple(result.values.items()), tuple(result.issues), issuer_problem)
 
     def search(self, kind, start, end, *, today=None):
         if kind not in FIELDS:
@@ -210,7 +238,7 @@ class FrdoPreparationRepository:
                 (*changes.values(), key))
         return {scope: {'id': key, 'fields': diff}} if diff else {}
 
-    def save_details(self, document_id, *, personal=None, training=None, program=None, expected_signature):
+    def save_details(self, document_id, *, personal=None, training=None, program=None, expected_signature, reason=""):
         """Единая атомарная правка дополнений. Архив и защищённый реестр не затрагиваются."""
         personal, training, program = personal or {}, training or {}, program or {}
         if set(personal) - set(PERSONAL_FIELDS) or set(training) - set(DETAIL_FIELDS) or set(program) - set(PROGRAM_FIELDS):
@@ -220,7 +248,8 @@ class FrdoPreparationRepository:
         if self.connection.in_transaction:
             raise FrdoError('Завершите текущую операцию с базой.')
         try:
-            with self.connection:
+            from proficentr.access import correction
+            with correction(self.connection, reason, bool(personal or training or program)), self.connection:
                 self.connection.execute('BEGIN IMMEDIATE')
                 review = self.review(document_id)
                 if review.signature != expected_signature:
@@ -260,6 +289,8 @@ class FrdoPreparationRepository:
                 changes.update(self._write_changes('training', 'frdo_training_details', 'training_id', document.training_id, asdict(old), training))
                 program_id = snapshot['basis']['training']['program_id']
                 current_program = self.programs.load(program_id)
+                if program:
+                    self.programs.require_editable(program_id)
                 if program and current_program.direction != document.direction:
                     raise FrdoError('Текущая программа относится к другой категории; уточняйте историческую запись обучения.')
                 changes.update(self._write_changes('program', 'programs', 'id', program_id, asdict(current_program), program))

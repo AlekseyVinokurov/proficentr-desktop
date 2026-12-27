@@ -49,6 +49,8 @@ class Storage:
 
 def backup_database(source: sqlite3.Connection, destination: Path) -> None:
     """Копия учитывает WAL. Файл назначения создаётся исключительно новым."""
+    if getattr(source, "session", None):
+        source.session.require(admin=True)
     if source.in_transaction:
         raise RuntimeError("Завершите текущую операцию с базой перед переносом.")
     size = source.execute("PRAGMA page_count").fetchone()[0] * source.execute("PRAGMA page_size").fetchone()[0]
@@ -68,6 +70,8 @@ def backup_database(source: sqlite3.Connection, destination: Path) -> None:
 
 def relocate_storage(source: Storage, connection: sqlite3.Connection, destination: Path) -> Storage:
     """Копия архива, затем атомарная смена настройки. Исходник сохраняется."""
+    from proficentr.access import require_admin
+    require_admin(connection)
     source.require_available()
     target = Storage(destination)
     if target.root.is_relative_to(source.root) or source.root.is_relative_to(target.root):

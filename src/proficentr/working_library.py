@@ -26,7 +26,7 @@ class PdfExporter(Protocol):
     def export(self, docx_bytes: bytes) -> bytes: ...
 
 
-def catalog():
+def catalog(connection=None):
     data = json.loads((RESOURCE_ROOT / 'manifest.json').read_text(encoding='utf-8'))
     items = data['templates']
     if data['version'] != 1 or len(items) != 24 or len({i['code'] for i in items}) != len(items):
@@ -37,6 +37,9 @@ def catalog():
             or not re.fullmatch(r'[a-f0-9]{64}',item['sha256']) or item['version']!=1
             or type(item['group']) is not bool or type(item['pdf']) is not bool):
             raise DocxError('Недопустимые свойства стандартного шаблона.')
+    if connection is not None:
+        rows = connection.execute("SELECT catalog_snapshot FROM working_template_events WHERE code LIKE 'n03_%' AND id IN (SELECT max(id) FROM working_template_events GROUP BY code)")
+        items.extend(json.loads(row[0]) for row in rows)
     return items
 
 
@@ -58,7 +61,7 @@ def complete_context(connection, context):
     work = c['work']; center=c.get('center',{}); student=c.get('student',{}); program=c.get('program',{})
     def contact(values):return ' / '.join(str(values.get(k,'')) for k in ('phone','email') if values.get(k))
     def bank(values):return '; '.join(str(values.get(k,'')) for k in ('bank_name','bik','settlement_account','correspondent_account') if values.get(k))
-    derived={'training_price':c.get('contract',{}).get('total_price',''),'organization_contact':contact(center),'student_contact':contact(student),'customer_contact':contact(c.get('customer',{})),
+    derived={'organization_contact':contact(center),'student_contact':contact(student),'customer_contact':contact(c.get('customer',{})),
         'organization_bank_details':bank(center),'customer_bank_details':bank(c.get('customer',{})),
         'identity_document':' '.join(str(student.get(k,'')) for k in ('passport_series','passport_number') if student.get(k)),
         'program_type':KINDS.get(program.get('direction'),{}).get(program.get('kind'),''),
@@ -77,7 +80,9 @@ def complete_context(connection, context):
         extra=json.loads(row[0]); work.update(extra.get('work',{}))
         for root in ('commission','modules','documents'):
             if root in extra:c[root]=extra[root]
-        for original,extra_row in zip(c['students'],extra.get('rows',[])):original.update(extra_row)
+        for original,extra_row in zip(c['students'],extra.get('rows',[])):
+            original.update({key:value for key,value in extra_row.items()
+                             if key not in ('theory_result','practical_result') or original.get('assessment_components_recorded') is not True})
     if not c['group'].get('name') and c['students']:c['group']['name']='Индивидуальное обучение' if len(c['students'])==1 else 'Индивидуальные обучения'
     from proficentr.issued_documents import KINDS as ISSUED_KINDS
     type_map={'dpo_upskilling':'dpo_upskilling_certificate','dpo_retraining':'dpo_retraining_diploma'}
@@ -115,6 +120,9 @@ class WorkingLibrary:
         self.access_check=access_check
 
     def access(self, permission):
+        if permission == "write":
+            from proficentr.access import require_admin
+            require_admin(self.connection)
         if self.access_check:self.access_check('templates.'+permission)
 
     def can_manage(self):
@@ -123,7 +131,7 @@ class WorkingLibrary:
 
     def item(self, code):
         self.access('read')
-        return next(i for i in catalog() if i['code']==code)
+        return next(i for i in catalog(self.connection) if i['code']==code)
 
     def current(self, code):
         self.access('read')
@@ -150,13 +158,25 @@ class WorkingLibrary:
 
     def configure(self, code, *, source=None, restore=False, background=None, mode=None):
         self.access('write');item=self.item(code);old=self.current(code)
+        if code.startswith('n03_') and (background is not None or mode not in (None,'none')):
+            raise DocxError('Оформление встроено в исходную форму N03. Подключите изменённый DOCX отдельной версией.')
         self.templates._require_idle();self.storage.require_available()
         base=None;origin='standard';image=None;bg_path='';bg_hash=''
         if source:
             path=Path(source).absolute()
             if any(p.is_symlink() for p in (path,*path.parents)):raise DocxError('Символические ссылки запрещены.')
             base=read_docx(path);origin='custom'
+            if code.startswith('n03_'):
+                from proficentr.approved_documents import adapt_template
+                adapted, variables, originals = adapt_template(base)
+                if originals:
+                    item = dict(item,variables=variables,original_variables=originals,
+                        required_variables=[v for v in variables if v not in ('issued.blank_series','issued.blank_number')],
+                        source_sha256=sha256(base).hexdigest(),sha256=sha256(adapted).hexdigest())
+                    base = adapted
         elif old and not restore:origin=old['origin']
+        elif code.startswith('n03_'):
+            raise DocxError('Для восстановления формы N03 повторно импортируйте локальный исходный комплект.')
         else:
             base=(RESOURCE_ROOT/item['path']).read_bytes()
             if sha256(base).hexdigest()!=item['sha256']:raise DocxError('Стандартный DOCX повреждён.')
@@ -199,6 +219,34 @@ class WorkingLibrary:
             raise
         return self.current(code)
 
+    def install_local(self, item, data):
+        """Install an approved local form without adding organization assets to resources."""
+        self.access('write')
+        self.templates._require_idle()
+        self.storage.require_available()
+        validate_template(data)
+        owned = []
+        try:
+            with self.connection:
+                self.connection.execute('BEGIN IMMEDIATE')
+                row = self.connection.execute(
+                    'SELECT catalog_snapshot,effective_version_id FROM working_template_events WHERE code=? ORDER BY id DESC LIMIT 1',
+                    (item['code'],)).fetchone()
+                if row and json.loads(row[0]) == item and self.templates.load(row[1]).sha256 == item['sha256']:
+                    self.templates.source(row[1])
+                    return row[1]
+                relative = 'templates/' + uuid4().hex + '.docx'
+                key = self.templates._insert(data, item['document_type'], item['variant'], item['name'],
+                    True, self.storage.root / relative, relative, owned)
+                self.connection.execute(
+                    "INSERT INTO working_template_events(code,base_version_id,effective_version_id,origin,mode,background_path,background_sha256,catalog_snapshot) VALUES (?,?,?,'custom','none','','',?)",
+                    (item['code'], key, key, json.dumps(item, ensure_ascii=False)))
+        except BaseException:
+            for path in reversed(owned):
+                path.unlink(missing_ok=True)
+            raise
+        return key
+
     def save_supplement(self, context, extra):
         self.access('use');self.templates._require_idle()
         allowed={'work','rows','commission','modules','documents'}
@@ -211,7 +259,10 @@ class WorkingLibrary:
         for row in extra.get('rows',[]):
             if type(row) is not dict or set(row)-set(ROW_WORK_FIELDS):raise DocxError('Дополнять можно только новые поля строки.')
         if len(extra.get('rows',[]))>len(probe.get('students',[])):raise DocxError('Лишние строки дополнительных сведений.')
-        for row,value in zip(probe.get('students',[]),extra.get('rows',[])):row.update(value)
+        for row,value in zip(probe.get('students',[]),extra.get('rows',[])):
+            if row.get('assessment_components_recorded') is True and any(key in value and value[key]!=row.get(key,'') for key in ('theory_result','practical_result')):
+                raise DocxError('Результаты экзамена исправляются в протоколе, а не в дополнительных сведениях.')
+            row.update(value)
         validate_context(probe)
         with self.connection:
             self.connection.execute('INSERT INTO template_supplements(binding,fields) VALUES (?,?)',(binding(context),json.dumps(extra,ensure_ascii=False)))
@@ -225,8 +276,13 @@ class WorkingLibrary:
             with self.connection:
                 self.connection.execute('BEGIN IMMEDIATE')
                 context=self.templates.complete_context(context)
+                from proficentr.document_requirements import template_program_problems
+                item = self.item(code)
+                problems = template_program_problems(item['document_type'], context, item.get('program_kind', ''))
+                if code.startswith('n03_') and problems:
+                    raise DocxError('\n'.join(problems))
                 context['document'].update(is_draft=True,is_test=False)
-                folder=self.templates._export_directory('working-documents');path=folder/('DRAFT-'+uuid4().hex+'.docx')
+                folder=self.templates._export_directory('working-documents');path=folder/('preview-'+uuid4().hex+'.docx')
                 generate_document(self.templates.source(current['effective_version_id']),context,path)
                 owned=True
                 self.connection.execute('INSERT INTO working_template_generations(template_version_id,relative_path,sha256,context_snapshot) VALUES (?,?,?,?)',
@@ -238,6 +294,9 @@ class WorkingLibrary:
 
     def context(self, kind, key):
         self.access('use')
+        if kind == 'contract_student':
+            from proficentr.contract_repository import ContractRepository
+            return ContractRepository(self.connection,self.storage).individual_sheet_context(*key)
         if kind=='training':
             from proficentr.admission import AdmissionRepository
             from proficentr.organization import TrainingCenterRepository
@@ -247,6 +306,9 @@ class WorkingLibrary:
             values=asdict(student)|{'full_name':student.full_name};c['student']={k:values.get(k,'') for k in SCHEMA['student']}
             p=json.loads(t.program_snapshot);c['program']={k:p.get('full_name' if k=='name' else k,'') for k in SCHEMA['program']}
             c['training'].update(start_date=t.start_date,end_date=t.end_date,state='Подготовка')
+            if t.group_id:
+                group=asdict(repo.trainings.load_group(t.group_id))
+                c['group']={key:group[key] for key in SCHEMA['group']}
             c['students']=[dict(c['student'],start_date=t.start_date,end_date=t.end_date)]
             return complete_context(self.connection,c)
         from proficentr.contract_repository import ContractRepository
@@ -256,7 +318,16 @@ class WorkingLibrary:
         from proficentr.issued_repository import IssuedDocumentRepository
         repositories={'contract':ContractRepository,'enrollment':EnrollmentOrderRepository,'protocol':AttestationRepository,'completion':CompletionRepository,'issued':IssuedDocumentRepository}
         repo=repositories[kind](self.connection,self.storage);document=repo.load(key)
-        if document.state=='draft':return repo.prepare(key).context
+        if document.state=='draft':
+            if kind=='contract':return repo._context(document,repo._trainings(repo.training_ids(key),required=True))
+            if kind=='enrollment':return repo._context(document,repo._trainings(document,repo.training_ids(key)))
+            if kind=='protocol':
+                results=repo.results(key)
+                return repo._context(document,repo._trainings(document,results),results)
+            if kind=='completion':
+                trainings,entries=repo._eligible(document,repo.entries(key))
+                return repo._context(document,trainings,entries)
+            return repo.draft_context(key)[0]
         repo.verify_document(key)
         c=json.loads(document.snapshot)['context']
         if kind=='issued':

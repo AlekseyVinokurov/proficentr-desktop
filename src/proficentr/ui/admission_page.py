@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, Signal, QMarginsF
 from PySide6.QtGui import QTextDocument, QPageSize
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from PySide6.QtWidgets import (QCheckBox,QComboBox,QDialog,QFileDialog,QFormLayout,QHBoxLayout,QLabel,
-    QGroupBox,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QScrollArea,QGridLayout,QHeaderView,QSizePolicy,QVBoxLayout,QWidget)
+    QGroupBox,QInputDialog,QLineEdit,QMessageBox,QPlainTextEdit,QPushButton,QScrollArea,QGridLayout,QHeaderView,QSizePolicy,QVBoxLayout,QWidget)
 
 from proficentr.admission import AdmissionRule, STATES, SOURCES, TYPES, BASES, EDUCATION_BASES
 from dataclasses import asdict
@@ -130,9 +130,9 @@ class AdmissionFormDialog(QDialog):
         rule=next(r for r in repository.applicable(training_id) if r.rule_key==item.key)
         self.setWindowTitle('Сформировать и зарегистрировать неподписанный DOCX');layout=QVBoxLayout(self);form=QFormLayout()
         self.template=QComboBox()
-        for t in repository.templates.list_versions(rule.document_type):
-            if t.active and t.variant in (rule.template_variant,rule.template_variant+'-'+json.loads(repository.trainings.load(training_id).program_snapshot)['direction']):self.template.addItem(t.name,t.id)
-        form.addRow('Утверждённый шаблон',self.template)
+        for t in repository.templates.admission_versions(rule, json.loads(repository.trainings.load(training_id).program_snapshot)):
+            self.template.addItem(t.name,t.id)
+        form.addRow('Рабочая версия шаблона',self.template)
         hint=QLabel(f'Подключите утверждённую форму «{TYPES[rule.document_type]}» в «Настройки → Шаблоны документов». Вариант формы задаётся в настройках требования приёма. Создание файла не подтверждает подписание.')
         hint.setWordWrap(True);layout.addWidget(hint)
         self.until=line(form,'Действует до (необязательно, ГГГГ-ММ-ДД)')
@@ -193,6 +193,7 @@ class AdmissionRuleDialog(QDialog):
 
 
 class AdmissionPage(QWidget):
+    workflow_requested=Signal(str,int)
     templates_requested=Signal()
     enrollment_requested=Signal(object,object)
     contract_requested=Signal(object,object)
@@ -209,6 +210,9 @@ class AdmissionPage(QWidget):
         for direction,kinds in KINDS.items():
             for key,label in kinds.items():self.kind.addItem(('ДПО' if direction=='dpo' else 'ПО')+' — '+label,key)
         self.program=QComboBox();self.program.addItem('Программа не выбрана',None)
+        for selector in (self.kind, self.program):
+            selector.setMinimumContentsLength(24)
+            selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         preview_form.addRow('Вид обучения',self.kind);preview_form.addRow('Программа из справочника',self.program)
         layout.addWidget(self.preview_selectors)
         self.print_button=QPushButton('Распечатать памятку');self.print_button.clicked.connect(self.print_memo)
@@ -232,7 +236,10 @@ class AdmissionPage(QWidget):
         row=QHBoxLayout()
         self.context_button=QPushButton('Основание обработки ПД и условия приёма');self.context_button.clicked.connect(self.edit_context)
         self.check_button=QPushButton('Проверить готовность');self.check_button.clicked.connect(self.refresh)
-        row.addWidget(self.context_button);row.addWidget(self.check_button);body.addLayout(row)
+        row.addWidget(self.context_button);row.addWidget(self.check_button)
+        self.workflow_button=QPushButton('Комплект документов по обучению');self.workflow_button.clicked.connect(self.open_workflow)
+        body.addLayout(row)
+        body.addWidget(self.workflow_button)
         self.table=make_table(['Документ или условие','Обязательность','Состояние','Действие'])
         self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(3,QHeaderView.ResizeMode.ResizeToContents)
@@ -266,6 +273,15 @@ class AdmissionPage(QWidget):
         self.search.editingFinished.connect(self.reload_trainings)
         self.reload_programs()
         self.reload_trainings()
+
+    def open_workflow(self):
+        key=self.training.currentData()
+        if key is not None:
+            try:
+                from proficentr.ui.document_requirements_dialog import DocumentRequirementsDialog
+                DocumentRequirementsDialog(self.repository.connection,self.repository.storage,key,self,
+                    on_action=self.workflow_requested.emit).exec()
+            except ERRORS as error:warn(self,error)
 
     def choose_training(self):
         if not self.repository:return
@@ -358,6 +374,11 @@ class AdmissionPage(QWidget):
                     original=self.table.cellWidget(number,3)
                     action=QPushButton(original.text());action.setEnabled(original.isEnabled());action.setToolTip(original.toolTip())
                     action.clicked.connect(lambda checked=False,n=number:self.table.cellWidget(n,3).click());row.addWidget(action)
+                    if entry.key.startswith("corporate_contract_") and not self.assessment.historical:
+                        sheet = QPushButton("Подготовить лист")
+                        sheet.setEnabled(original.isEnabled())
+                        sheet.clicked.connect(lambda checked=False, key=entry.key: self.open_individual_sheet(key))
+                        row.addWidget(sheet)
                     details=QPushButton('Подробнее');details.setToolTip('Выбрать документ: сведения, получение, повторное использование и история.')
                     details.clicked.connect(lambda checked=False,n=number:self.table.selectRow(n));row.addWidget(details)
                 elif self.assessment and entry.title=='Договор на обучение':
@@ -407,6 +428,8 @@ class AdmissionPage(QWidget):
                 self.state.setText(self.checklist.notice)
             else:self.state.clear();self.summary.clear()
         except ERRORS as error:self.state.setText(str(error))
+        for selector in (self.kind, self.program):
+            selector.setToolTip(selector.currentText())
         self.empty.setVisible(self.assessment is None)
         self.empty_space.hide()
         self.work_scroll.setVisible(self.checklist is not None)
@@ -425,6 +448,33 @@ class AdmissionPage(QWidget):
         if self.assessment and not self.assessment.historical:
             training=self.repository.trainings.load(self.assessment.training_id)
             self.contract_requested.emit([training.id],training.group_id)
+
+    def open_individual_sheet(self, key: str) -> None:
+        from proficentr.working_library import WorkingLibrary, catalog
+        from proficentr.ui.working_templates_page import WorkingDocumentDialog
+        try:
+            training_id = self.assessment.training_id
+            if self.assessment.historical or not any(rule.rule_key == key for rule in self.repository.applicable(training_id)):
+                raise ValueError("Состав договоров изменился. Повторите проверку приёма.")
+            contract_id = int(key.removeprefix("corporate_contract_"))
+            library = WorkingLibrary(self.repository.connection, self.repository.storage)
+            forms = [item for item in catalog(library.connection)
+                     if item.get("workflow") == "corporate_individual_sheet"
+                     and any(v.active for v in library.templates.list_versions(item["document_type"], item["variant"]))]
+            if not forms:
+                raise ValueError("Нет активного индивидуального листа к корпоративному договору. "
+                                 "Проверьте подключение формы в настройках рабочих шаблонов.")
+            form = forms[0]
+            if len(forms) > 1:
+                labels = [f"{i}. {item['name']}" for i, item in enumerate(forms, 1)]
+                choice, ok = QInputDialog.getItem(self, "Индивидуальный лист", "Форма", labels, 0, False)
+                if not ok:
+                    return
+                form = forms[labels.index(choice)]
+            dialog = WorkingDocumentDialog(library, form["code"], self, contract_student=(contract_id, training_id))
+            dialog.exec()
+        except ERRORS as error:
+            warn(self, error)
 
     def row_action(self,row,form):
         self.table.selectRow(row)

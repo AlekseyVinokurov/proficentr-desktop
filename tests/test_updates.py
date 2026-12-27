@@ -31,12 +31,12 @@ def package(tmp_path, names=None):
 
 
 def manifest(path):
-    return dict(format=1, version='0.3.0', filename='Proficentr-0.3.0-Windows.zip',
+    return dict(format=1, version='1.0.0', filename='Proficentr-1.0.0-Windows.zip',
                 size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                 platform='windows-x86_64', min_updater=1, schema=3)
 
 
-@pytest.mark.parametrize('a,b', [('0.9.0','0.10.0'), ('v1.0.0','2.0.0'), ('1.2.9','1.2.10')])
+@pytest.mark.parametrize('a,b', [('1.0.0-rc.1','1.0.0'), ('0.9.0','0.10.0'), ('v1.0.0','2.0.0'), ('1.2.9','1.2.10')])
 def test_version_order(a,b):
     assert updates.version(a) < updates.version(b)
 
@@ -67,7 +67,7 @@ def test_redirect_policy():
         updates._Redirect().redirect_request(req, None, 302, '', {}, 'https://evil.test/file')
 
 
-@pytest.mark.parametrize('tag,result', [('v0.3.0',True),('v0.2.0',False),('v0.1.0',False)])
+@pytest.mark.parametrize('tag,result', [('v1.0.0',True),('v0.2.0',False),('v0.1.0',False)])
 def test_release_discovery(tag, result, monkeypatch, tmp_path):
     def download(url, dest, limit):
         assert url == updates.API_URL
@@ -88,17 +88,17 @@ def test_offline(monkeypatch, tmp_path):
 def test_signed_package(signed, tmp_path):
     path=package(tmp_path)
     raw=json.dumps(manifest(path)).encode()
-    checked=updates.verify_manifest(raw,signed.sign(raw),'0.3.0')
+    checked=updates.verify_manifest(raw,signed.sign(raw),'1.0.0')
     assert (updates.unpack(path,checked,tmp_path/'stage')/'Proficentr.exe').read_bytes()==b'synthetic'
 
 
 def test_wrong_signature(signed,tmp_path):
     raw=json.dumps(manifest(package(tmp_path))).encode()
     with pytest.raises(InvalidSignature):
-        updates.verify_manifest(raw,b'0'*64,'0.3.0')
-    changed=raw.replace(b'0.3.0',b'0.4.0')
+        updates.verify_manifest(raw,b'0'*64,'1.0.0')
+    changed=raw.replace(b'1.0.0',b'1.0.1')
     with pytest.raises(InvalidSignature):
-        updates.verify_manifest(changed,signed.sign(raw),'0.4.0')
+        updates.verify_manifest(changed,signed.sign(raw),'1.0.1')
 
 
 @pytest.mark.parametrize('field,value', [('platform','linux'),('min_updater',2),('version','0.1.0'),('filename','evil.exe'),('size',-1)])
@@ -106,7 +106,7 @@ def test_signed_incompatible_manifest(signed,tmp_path,field,value):
     data=manifest(package(tmp_path));data[field]=value
     raw=json.dumps(data).encode()
     with pytest.raises(ValueError):
-        updates.verify_manifest(raw,signed.sign(raw),'0.3.0')
+        updates.verify_manifest(raw,signed.sign(raw),'1.0.0')
 
 
 def test_corrupt_archive(tmp_path):

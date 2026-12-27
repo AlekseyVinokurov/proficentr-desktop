@@ -154,12 +154,12 @@ def test_draft_edit_remove_links_change_customer_and_stale_revision(records):
     assert r.repo.load(saved.id) == changed
 
 
-def test_preview_uses_real_data_has_visible_stamp_and_takes_no_number(records):
+def test_preview_preserves_layout_and_takes_no_number(records):
     r = records; r.template()
     saved = draft(r)
     path, review = r.repo.preview(saved.id)
     text = '\n'.join(p.text for p in Document(path).paragraphs)
-    assert text.startswith('ПРОЕКТ ДОГОВОРА — НЕ ЗАРЕГИСТРИРОВАН')
+    assert 'ПРОЕКТ' not in text and 'НЕ ЗАРЕГИСТРИРОВАН' not in text
     assert r.first.full_name in Document(path).tables[0].cell(0, 0).text
     assert 'Вымышленный центр' in text
     assert r.repo.load(saved.id) == saved
@@ -408,7 +408,12 @@ def test_migration_eight_preserves_all_seven_tables_and_files(tmp_path, monkeypa
             document = Document(); document.add_paragraph('{{ document.number }}'); document.save(source)
             from proficentr.document_templates import TemplateRepository
             templates = TemplateRepository(db.connection, storage)
-            version = templates.register(source, 'contract_person', 'dpo', 'Тестовая форма')
+            # Seed schema 7 directly: the current registration API also writes schema 18 events.
+            relative = 'templates/' + '0' * 32 + '.docx'
+            with db.connection:
+                key = templates._insert(source.read_bytes(), 'contract_person', 'dpo', 'Тестовая форма',
+                                        True, storage.root / relative, relative, [])
+            version = templates.load(key)
             tables = ('schema_migrations', 'training_center', 'students', 'counterparties', 'programs', 'training_groups', 'trainings', 'document_templates')
             columns = {table: legacy_columns(db.connection, table) for table in tables}
             before = {table: db.connection.execute(f'SELECT * FROM {table}').fetchall() for table in tables}

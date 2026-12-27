@@ -72,12 +72,13 @@ class StudentRepository:
         )
         return [DuplicateMatch(row, "snils" if student.snils and row.snils == student.snils else "name_birth_date") for row in rows]
 
-    def save(self, student: Student, *, allow_duplicates=False, today: date | None = None) -> Student:
+    def save(self, student: Student, *, reason: str = "", allow_duplicates=False, today: date | None = None) -> Student:
         student = validate_student(student, today=today)
         if self.connection.in_transaction:
             raise StudentRepositoryError("Завершите текущую операцию с базой перед сохранением.")
         try:
-            with self.connection:
+            from proficentr.access import correction
+            with correction(self.connection, reason, student.id is not None), self.connection:
                 self.connection.execute("BEGIN IMMEDIATE")
                 matches = self.find_duplicates(student)
                 if matches and not allow_duplicates:

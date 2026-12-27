@@ -44,7 +44,7 @@ def complete(r, direction='dpo', kind='dpo_upskilling'):
     enrollment.confirm_signing(o.id,signed_date='2020-02-02',confirmed_by='Тест',grounds_checked=True,education_checked=True)
     protocols=AttestationRepository(r.db.connection,r.storage);protocols.templates.register(r.source,'protocol_'+direction,'standard','Вымышленный протокол')
     p=protocols.save(AttestationProtocol(protocol_date='2020-04-01',attestation_date='2020-04-01',group_id=r.group.id,direction=direction),
-        [AttestationResult(t.id,'passed',qualification='Профессия '+str(i) if direction=='po' else '',qualification_grade=str(i+2) if direction=='po' else '') for i,t in enumerate(r.members)])
+        [AttestationResult(t.id,'passed',qualification='Профессия '+str(i) if direction=='po' else '',qualification_grade=str(i+2) if direction=='po' else '',theory_result='Synthetic passed theory' if direction=='po' else '',practical_result='Synthetic passed practice' if direction=='po' else '') for i,t in enumerate(r.members)])
     p=protocols.register(p.id,protocols.prepare(p.id).signature);protocols.confirm_signing(p.id,signed_date='2020-04-01',confirmed_by='Тест')
     source=r.source.parent/'completion-for-issued.docx';d=Document();d.add_paragraph('{{ document.number }}')
     d.add_paragraph('{% for row in students %}{{ row.full_name }} {{ row.completion_date }}{% endfor %}');d.save(source)
@@ -87,7 +87,7 @@ def pdf(path):
 def test_document_kinds_auto_historical_fields_and_docx(records,direction,kind,prefix):
     r=complete(records,direction,kind);d=draft(r)
     preview,review=r.repo.preview(d.id)
-    assert 'ПРОЕКТ ВЫПУСКНОГО ДОКУМЕНТА' in Document(preview).paragraphs[0].text
+    assert 'ПРОЕКТ' not in '\n'.join(p.text for p in Document(preview).paragraphs)
     assert not r.db.connection.execute('SELECT * FROM issued_sequences').fetchall()
     d=r.repo.register(d.id,review.signature)
     assert d.number==prefix+'-2020-0001' and d.state=='registered' and d.kind==document_kind(direction,kind)

@@ -62,7 +62,7 @@ def test_dpo_individual_group_subset_preview_register_sign(attestations,count,gr
     r=attestations
     p=draft(r,ids=[t.id for t in r.members[:count]],group_id=r.group.id if group else None,chair='Председатель Тестов',members='Члены комиссии')
     path,review=r.repo.preview(p.id)
-    assert 'ПРОЕКТ ПРОТОКОЛА' in Document(path).paragraphs[0].text
+    assert 'ПРОЕКТ' not in '\n'.join(p.text for p in Document(path).paragraphs)
     assert r.repo.load(p.id).number is None
     assert not r.db.connection.execute('SELECT * FROM attestation_sequences').fetchall()
     p=r.repo.register(p.id,review.signature)
@@ -101,7 +101,7 @@ def test_po_qualification_and_individual_training(attestations):
     r.orders.templates.register(source,'enrollment_order','po-individual','Вымышленный приказ ПО')
     order_sign(r,order_register(r,order_draft(r,ids=[t.id])))
     r.repo=old
-    p=sign(r,register(r,draft(r,direction='po',results=[AttestationResult(t.id,'passed','зачёт','Вымышленная профессия','3 разряд','Пример')],protocol_date='2021-02-01',attestation_date='2021-02-01')))
+    p=sign(r,register(r,draft(r,direction='po',results=[AttestationResult(t.id,'passed','зачёт','Вымышленная профессия','3 разряд','Пример','Теория: зачёт','Практика: зачёт')],protocol_date='2021-02-01',attestation_date='2021-02-01')))
     assert p.kind=='Квалификационный экзамен'
     assert json.loads(p.snapshot)['template']['document_type']=='protocol_po'
     assert '3 разряд' in Document(r.repo.verify_document(p.id)).tables[0].cell(0,2).text

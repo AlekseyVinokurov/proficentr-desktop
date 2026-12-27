@@ -6,6 +6,7 @@ import uuid
 import sqlite3
 
 from proficentr.settings import _require_local
+from proficentr.access import Access, Connection
 
 
 # Каждая новая миграция добавляется в конец; уже применённые не изменяются.
@@ -651,6 +652,156 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
           for table in ('working_template_events','template_supplements','working_template_generations')),
     ),
 
+    # N04: immutable education evidence and supplements linked to a primary document.
+    (
+        """INSERT INTO admission_rules(rule_key,title,program_kind,source,reference,required,document_type,scope,version,sign_required,reusable,waiver_allowed,active)
+        SELECT 'po_initial_eligibility','Проверено отсутствие прежней профессии для профессиональной подготовки',
+            'po_initial_training','law','273-ФЗ, часть 2 статьи 73',1,'condition','first_profession',1,0,0,0,1
+        WHERE NOT EXISTS (SELECT 1 FROM admission_rules WHERE rule_key='po_initial_eligibility')""",
+        """INSERT INTO admission_rules(rule_key,title,program_kind,source,reference,required,document_type,scope,version,sign_required,reusable,waiver_allowed,active)
+        SELECT 'po_upskilling_profile','Проверено соответствие программы имеющейся профессии / должности',
+            'po_upskilling','law','273-ФЗ, часть 4 статьи 73',1,'condition','same_profession',1,0,0,0,1
+        WHERE NOT EXISTS (SELECT 1 FROM admission_rules WHERE rule_key='po_upskilling_profile')""",
+        "ALTER TABLE attestation_results ADD COLUMN theory_result TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE attestation_results ADD COLUMN practical_result TEXT NOT NULL DEFAULT ''",
+        """CREATE TRIGGER po_exam_requires_parts BEFORE UPDATE ON attestation_protocols
+        WHEN NEW.state='signed' AND NEW.direction='po' AND
+            (NOT EXISTS (SELECT 1 FROM attestation_results WHERE protocol_id=NEW.id)
+             OR EXISTS (SELECT 1 FROM attestation_results WHERE protocol_id=NEW.id AND result='passed'
+                        AND (length(trim(theory_result))=0 OR length(trim(practical_result))=0)))
+        BEGIN SELECT RAISE(ABORT,'PO qualification exam requires theory and practical results'); END""",
+        """CREATE TABLE dpo_education_confirmations (
+        id INTEGER PRIMARY KEY,training_id INTEGER NOT NULL REFERENCES trainings(id),
+        education_level TEXT NOT NULL CHECK(education_level IN ('spo','vo')),
+        document_date TEXT NOT NULL CHECK(date(document_date) IS NOT NULL AND date(document_date)=document_date),
+        reference TEXT NOT NULL CHECK(length(trim(reference))>0),
+        confirmed_on TEXT NOT NULL CHECK(date(confirmed_on) IS NOT NULL AND date(confirmed_on)=confirmed_on AND confirmed_on>=document_date),
+        responsible TEXT NOT NULL CHECK(length(trim(responsible))>0),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+        """CREATE VIEW dpo_admission_education AS
+        SELECT t.id AS training_id,coalesce((SELECT e.education_basis
+            FROM admission_enrollment_checks a
+            JOIN training_enrollments te ON te.order_id=a.order_id
+            JOIN json_each(a.assessment) r
+            JOIN json_each(r.value,'$.document_event_ids') event_ids
+            JOIN admission_document_events e ON e.id=event_ids.value
+            JOIN admission_documents d ON d.id=e.document_id
+            WHERE te.training_id=t.id AND json_extract(r.value,'$.training_id')=t.id
+            AND d.rule_key='dpo_education' AND d.student_id=t.student_id AND e.state='verified'
+            ORDER BY e.id DESC LIMIT 1),'') AS education_basis
+        FROM trainings t""",
+        """CREATE TABLE issued_document_supplements (
+        id INTEGER PRIMARY KEY,document_id INTEGER NOT NULL REFERENCES issued_documents(id),
+        revision INTEGER NOT NULL CHECK(revision>0),template_id INTEGER NOT NULL REFERENCES document_templates(id),
+        document_path TEXT NOT NULL UNIQUE,document_sha256 TEXT NOT NULL CHECK(length(document_sha256)=64),
+        context_snapshot TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(document_id,revision))""",
+        """CREATE TABLE frdo_submission_events (
+        id INTEGER PRIMARY KEY,package_id TEXT NOT NULL,document_id INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('sent','accepted','rejected')),
+        event_date TEXT NOT NULL CHECK(date(event_date) IS NOT NULL AND date(event_date)=event_date),
+        reference TEXT NOT NULL CHECK(length(trim(reference))>0),responsible TEXT NOT NULL CHECK(length(trim(responsible))>0),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(package_id,document_id) REFERENCES frdo_package_documents(package_id,document_id))""",
+        'CREATE UNIQUE INDEX frdo_submission_evidence_unique ON frdo_submission_events(package_id,document_id,state,event_date,reference,responsible)',
+        """CREATE TRIGGER frdo_submission_transition BEFORE INSERT ON frdo_submission_events
+        WHEN NOT (
+            (NEW.state='sent' AND coalesce((SELECT state FROM frdo_submission_events
+                WHERE package_id=NEW.package_id AND document_id=NEW.document_id ORDER BY id DESC LIMIT 1),'prepared') IN ('prepared','sent','rejected'))
+            OR (NEW.state IN ('accepted','rejected') AND coalesce((SELECT state FROM frdo_submission_events
+                WHERE package_id=NEW.package_id AND document_id=NEW.document_id ORDER BY id DESC LIMIT 1),'prepared')='sent'))
+        OR NEW.event_date<coalesce((SELECT event_date FROM frdo_submission_events WHERE package_id=NEW.package_id
+            AND document_id=NEW.document_id ORDER BY id DESC LIMIT 1),
+            (SELECT substr(created_at,1,10) FROM frdo_packages WHERE id=NEW.package_id))
+        BEGIN SELECT RAISE(ABORT,'Invalid FRDO submission transition'); END""",
+        *(f"CREATE TRIGGER {table}_no_{action.lower()} BEFORE {action} ON {table} BEGIN SELECT RAISE(ABORT,'Workflow evidence is immutable'); END"  # nosec B608 # Fixed internal identifiers.
+          for table in ('dpo_education_confirmations','issued_document_supplements','frdo_submission_events') for action in ('UPDATE','DELETE')),
+        *(f"CREATE TRIGGER {table}_no_replace BEFORE INSERT ON {table} WHEN EXISTS (SELECT 1 FROM {table} WHERE id=NEW.id) BEGIN SELECT RAISE(ABORT,'Workflow evidence is immutable'); END"  # nosec B608 # Fixed internal identifiers.
+          for table in ('dpo_education_confirmations','issued_document_supplements','frdo_submission_events')),
+        *(f"""CREATE TRIGGER issued_education_{action.lower()} BEFORE {action} ON issued_documents
+        WHEN NEW.state='registered' AND NEW.direction='dpo'
+        AND coalesce((SELECT education_basis FROM dpo_admission_education WHERE training_id=NEW.training_id),'') NOT IN ('spo','vo')
+        AND NOT EXISTS (SELECT 1 FROM dpo_education_confirmations p
+                        WHERE p.training_id=NEW.training_id AND p.document_date<=NEW.document_date)
+        BEGIN SELECT RAISE(ABORT,'DPO issuance requires confirmed SPO or higher education'); END"""  # nosec B608 # Fixed trigger actions.
+          for action in ('INSERT','UPDATE')),
+        """CREATE TRIGGER supplement_requires_primary BEFORE INSERT ON issued_document_supplements
+        WHEN NOT EXISTS (SELECT 1 FROM issued_documents WHERE id=NEW.document_id AND state='registered'
+                          AND kind IN ('dpo_retraining_diploma','po_profession_certificate'))
+        BEGIN SELECT RAISE(ABORT,'Supplement requires a registered diploma or PO certificate'); END""",
+        """CREATE TRIGGER admission_verified_evidence BEFORE INSERT ON admission_checks
+        WHEN NEW.state='verified' AND NEW.document_id IS NULL
+          AND json_extract(NEW.rule_snapshot,'$.document_type')!='condition'
+        BEGIN SELECT RAISE(ABORT,'Verified admission document requires evidence'); END""",
+    ),
+
+    # N04: editorial readiness is independent of formal activation.
+    (
+        "ALTER TABLE regulatory_versions ADD COLUMN readiness TEXT NOT NULL DEFAULT 'working' CHECK(readiness IN ('working','final'))",
+        "DROP TRIGGER regulatory_versions_no_update",
+        """UPDATE regulatory_versions SET readiness='final'
+        WHERE (note LIKE 'N03: %' AND (docx_path!='' OR pdf_path!=''))
+           OR (approval_basis!='' AND (docx_path!='' OR pdf_path!=''))
+           OR EXISTS (SELECT 1 FROM regulatory_status_events e WHERE e.version_id=regulatory_versions.id AND e.status='active')""",
+        """CREATE TRIGGER regulatory_versions_no_update BEFORE UPDATE ON regulatory_versions
+        BEGIN SELECT RAISE(ABORT,'Regulatory history is immutable'); END""",
+        """CREATE TRIGGER regulatory_activation_ready BEFORE INSERT ON regulatory_status_events
+        WHEN NEW.status='active' AND (SELECT readiness FROM regulatory_versions WHERE id=NEW.version_id)!='final'
+        BEGIN SELECT RAISE(ABORT,'Regulatory activation requires a finalized revision'); END""",
+        """INSERT INTO working_template_events(code,base_version_id,effective_version_id,origin,mode,background_path,background_sha256,catalog_snapshot)
+        SELECT code,base_version_id,effective_version_id,origin,mode,background_path,background_sha256,
+            json_set(catalog_snapshot,'$.workflow',CASE
+                WHEN json_extract(catalog_snapshot,'$.document_type')='contract_legal' THEN 'corporate_contract'
+                WHEN json_extract(catalog_snapshot,'$.source_name') LIKE 'Приложение_2_%' THEN 'corporate_individual_sheet'
+                ELSE '' END)
+        FROM working_template_events WHERE code GLOB 'n03_*'
+          AND id IN (SELECT max(id) FROM working_template_events GROUP BY code)
+          AND json_extract(catalog_snapshot,'$.workflow') IS NULL""",
+    ),
+
+    (
+        "CREATE TABLE storage_identity(identity TEXT PRIMARY KEY)",
+        "INSERT INTO storage_identity VALUES(lower(hex(randomblob(16))))",
+        """CREATE TABLE accounts (
+            id INTEGER PRIMARY KEY, login TEXT NOT NULL, login_key TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL CHECK(role IN ('admin','employee')), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+            revision INTEGER NOT NULL DEFAULT 1, salt BLOB NOT NULL, digest BLOB NOT NULL,
+            rounds INTEGER NOT NULL CHECK(rounds BETWEEN 600000 AND 5000000))""",
+        """CREATE TRIGGER accounts_last BEFORE UPDATE ON accounts WHEN OLD.active=1 AND OLD.role='admin'
+           AND (NEW.active=0 OR NEW.role!='admin') AND NOT EXISTS(
+           SELECT 1 FROM accounts WHERE id<>OLD.id AND active=1 AND role='admin')
+           BEGIN SELECT RAISE(ABORT,'Last administrator'); END""",
+        """CREATE TRIGGER accounts_keep BEFORE DELETE ON accounts BEGIN SELECT RAISE(ABORT,'Deactivate only'); END""",
+        """CREATE TABLE audit_events (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           actor INTEGER NOT NULL REFERENCES accounts(id), operation TEXT NOT NULL, entity TEXT NOT NULL,
+           entity_id TEXT NOT NULL, changes TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '')""",
+        """CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT,'Immutable'); END""",
+        """CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT,'Immutable'); END""",
+        """CREATE TRIGGER audit_no_replace BEFORE INSERT ON audit_events WHEN EXISTS(SELECT 1 FROM audit_events WHERE id=NEW.id)
+           BEGIN SELECT RAISE(ABORT,'Immutable'); END""",
+        """CREATE TABLE backup_policy (id INTEGER PRIMARY KEY CHECK(id=1), destination TEXT NOT NULL,
+           interval_hours INTEGER NOT NULL CHECK(interval_hours BETWEEN 0 AND 720),
+           retention INTEGER NOT NULL CHECK(retention BETWEEN 1 AND 365), last_success TEXT NOT NULL DEFAULT '')""",
+        """CREATE TABLE update_permits (digest TEXT PRIMARY KEY, actor INTEGER NOT NULL REFERENCES accounts(id),
+           revision INTEGER NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+    ),
+    (
+        """CREATE TABLE program_revisions (
+            id INTEGER PRIMARY KEY REFERENCES programs(id), root INTEGER NOT NULL REFERENCES programs(id),
+            state TEXT NOT NULL CHECK(state IN ('review','draft','approved')),
+            effective TEXT NOT NULL DEFAULT '', expires TEXT NOT NULL DEFAULT '',
+            approved_by INTEGER REFERENCES accounts(id), archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+            CHECK(state != 'approved' OR (approved_by IS NOT NULL AND effective <> '')))""",
+        "INSERT INTO program_revisions(id,root,state,archived) SELECT id,id,'review',1-active FROM programs",
+        """CREATE TABLE program_files (
+            id INTEGER PRIMARY KEY, program_id INTEGER NOT NULL REFERENCES program_revisions(id),
+            original_name TEXT NOT NULL, relative_path TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL,
+            uploaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, actor INTEGER NOT NULL REFERENCES accounts(id))""",
+        """CREATE TRIGGER program_files_immutable BEFORE UPDATE ON program_files
+           BEGIN SELECT RAISE(ABORT,'immutable attachment'); END""",
+        """CREATE TRIGGER program_files_keep BEFORE DELETE ON program_files
+           BEGIN SELECT RAISE(ABORT,'immutable attachment'); END""",
+    ),
 )
 
 
@@ -660,14 +811,21 @@ class Database:
         _require_local(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(
-            f"{self.path.as_uri()}?mode={'rwc' if create else 'rw'}", uri=True, timeout=10
+            f"{self.path.as_uri()}?mode={'rwc' if create else 'rw'}", uri=True, timeout=10, factory=Connection, cached_statements=0
         )
         try:
             self.connection.execute("PRAGMA foreign_keys = ON")
             self._migrate()
+            if self.connection.execute("SELECT 1 FROM sqlite_master WHERE name='accounts'").fetchone():
+                if self.connection.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
+                    Access(self.connection)
         except Exception:
             self.close()
             raise
+
+    @property
+    def access(self) -> Access:
+        return self.connection.session or Access(self.connection)
 
     def _migrate(self) -> None:
         # Блокировка до чтения версии исключает гонку двух первых запусков.

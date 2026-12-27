@@ -100,11 +100,14 @@ class TrainingRepository:
         return json.dumps({key: getattr(program, key) for key in SNAPSHOT_FIELDS
                            if key not in {"dpo_area", "dpo_group", "po_profession"} or getattr(program, key)}, ensure_ascii=False)
 
-    def save_group(self, group, *, change_program=False, allow_overlap=False):
+    def save_group(self, group, *, reason="", change_program=False, allow_overlap=False):
+        from proficentr.access import correction
         group = validate_group(group)
-        with self.transaction():
+        with correction(self.connection, reason, group.id is not None), self.transaction():
             old = self.load_group(group.id) if group.id else None
             changed = old is not None and old.program_id != group.program_id
+            if old is None or changed or old.start_date != group.start_date:
+                self.programs.require_effective(group.program_id, group.start_date)
             snapshot = self._snapshot(group.program_id, require_active=old is None or changed)
             if changed:
                 if self.has_enrollments and self.connection.execute("SELECT 1 FROM training_enrollments e JOIN trainings t ON t.id = e.training_id WHERE t.group_id = ?", (group.id,)).fetchone():
@@ -114,6 +117,8 @@ class TrainingRepository:
                     raise ProgramChangeRequired("Программа группы изменена. Явно подтвердите обновление программы и снимков всех подготовительных записей состава.")
                 if any(state not in (PREPARATION, EXCLUDED) for _, state in members):
                     raise ValueError("Есть оформленные записи: изменение программы группы запрещено.")
+                for day, in self.connection.execute("SELECT DISTINCT start_date FROM trainings WHERE group_id=?", (group.id,)):
+                    self.programs.require_effective(group.program_id, day)
                 self.connection.execute("UPDATE trainings SET program_id = ?, program_snapshot = ? WHERE group_id = ?",
                                         (group.program_id, snapshot, group.id))
                 if not allow_overlap and self.connection.execute(
@@ -135,8 +140,9 @@ class TrainingRepository:
             self.connection.execute("UPDATE training_groups SET active = ? WHERE id = ?", (active, group_id))
         return self.load_group(group_id)
 
-    def save(self, training, *, refresh_snapshot=False, allow_overlap=False):
-        with self.transaction():
+    def save(self, training, *, reason="", refresh_snapshot=False, allow_overlap=False):
+        from proficentr.access import correction
+        with correction(self.connection, reason, training.id is not None), self.transaction():
             record_id = self._save(training, refresh_snapshot=refresh_snapshot, allow_overlap=allow_overlap)
         return self.load(record_id)
 
@@ -167,10 +173,12 @@ class TrainingRepository:
         if born is None:
             raise ValueError("Выберите существующего слушателя.")
         if not is_adult(iso_date(born[0], "Дата рождения"), iso_date(training.start_date, "Дата начала")):
-            raise ValueError("На дату начала обучения слушателю должно исполниться 18 лет.")
+            raise ValueError("Текущая модель приёма рассчитана на совершеннолетних (18 лет на дату начала). Обучение несовершеннолетнего требует отдельного решения и проверки представительства.")
         changed = old is not None and training.program_id != old.program_id
         if changed and not refresh_snapshot:
             raise ProgramChangeRequired("Подтвердите изменение программы и обновление её снимка.")
+        if old is None or changed or refresh_snapshot or old.start_date != training.start_date:
+            self.programs.require_effective(training.program_id, training.start_date)
         snapshot = self._snapshot(training.program_id, require_active=old is None or changed) if old is None or changed or refresh_snapshot else old.program_snapshot
         if training.group_id is not None and self.connection.execute(
             "SELECT 1 FROM trainings WHERE group_id = ? AND student_id = ? AND state = 'preparation' AND id != ?",

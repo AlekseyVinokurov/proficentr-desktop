@@ -73,12 +73,13 @@ class CounterpartyRepository:
         )
         return [DuplicateMatch(row, "inn" if counterparty.inn and row.inn == counterparty.inn else "name") for row in rows]
 
-    def save(self, counterparty: Counterparty, *, allow_duplicates=False) -> Counterparty:
+    def save(self, counterparty: Counterparty, *, reason: str = "", allow_duplicates=False) -> Counterparty:
         counterparty = validate_counterparty(counterparty)
         if self.connection.in_transaction:
             raise CounterpartyRepositoryError("Завершите текущую операцию с базой перед сохранением.")
         try:
-            with self.connection:
+            from proficentr.access import correction
+            with correction(self.connection, reason, counterparty.id is not None), self.connection:
                 self.connection.execute("BEGIN IMMEDIATE")
                 matches = self.find_duplicates(counterparty)
                 if matches and not allow_duplicates:

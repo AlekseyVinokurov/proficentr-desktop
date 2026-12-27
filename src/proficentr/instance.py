@@ -27,3 +27,21 @@ def exclusive(name: str):
         yield
     finally:
         kernel.CloseHandle(handle)
+
+
+@contextmanager
+def storage_lock(root):
+    """The lock lives outside the storage tree so a restore may swap the entire tree."""
+    path = root.with_name("." + root.name + ".proficentr.lock")
+    with path.open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError("Хранилище занято другим экземпляром программы.") from error
+        yield

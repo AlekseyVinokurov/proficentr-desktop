@@ -45,3 +45,5 @@ class AttestationResult:
     qualification: str = ''
     qualification_grade: str = ''
     note: str = ''
+    theory_result: str = ''
+    practical_result: str = ''
