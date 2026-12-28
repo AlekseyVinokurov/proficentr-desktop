@@ -66,45 +66,57 @@ def main() -> int:
             return 0
         except Exception:
             return 1
-    app = QApplication([sys.argv[0]])
-    _ensure_cyrillic_font(app)
-    app.setApplicationName("Proficentr Desktop")
-    translator = QTranslator(app)
-    translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
-    translated = translator.load("qtbase_ru", translations)
-    if translated:
-        app.installTranslator(translator)
-    app.setWindowIcon(app.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
+    app = translator = None
+    stage = "qt"
+    restart = args.update_ready
     locks = ExitStack()
     try:
+        app = QApplication([sys.argv[0]])
+        _ensure_cyrillic_font(app)
+        app.setApplicationName("Proficentr Desktop")
+        translator = QTranslator(app)
+        translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        translated = translator.load("qtbase_ru", translations)
+        if translated:
+            app.installTranslator(translator)
+        app.setWindowIcon(app.style().standardIcon(QStyle.StandardPixmap.SP_FileDialogDetailedView))
+        stage = "validate_restart"
         from proficentr.instance import exclusive, storage_lock
         if args.update_ready:
             from proficentr.updater import validate_restart
             validate_restart(args.update_ready)
+        stage = "app_lock"
         if not args.update_ready:
             # Only briefly test the update lock; the app lock lives until shutdown.
             with exclusive("update"):
                 locks.enter_context(exclusive("app"))
         else:
             locks.enter_context(exclusive("app"))
+        stage = "prepare_storage"
         storage = prepare_storage()
         if storage is None:
+            if restart:
+                raise RuntimeError("Не найдено хранилище обновления.")
             if args.smoke_test:
                 raise ValueError("Для smoke-test задайте PROFICENTR_DATA_DIR.")
             selected = QFileDialog.getExistingDirectory(None, "Выберите пустую локальную папку для данных Proficentr")
             if not selected:
                 return 0
             storage = prepare_storage(Path(selected))
+        stage = "storage_lock"
         locks.enter_context(storage_lock(storage.root))
+        stage = "open_database"
         with open_database(storage) as database, ExitStack() as widgets:
             if args.smoke_test and database.connection.session:
                 raise PermissionError("Проверка запуска доступна только для тестовой базы без пользователей.")
             if not args.smoke_test:
+                stage = "credentials"
                 from proficentr.ui.security import credentials
                 session = database.access
                 session.storage_locked = True
                 if not credentials(session, ready=args.update_ready):
                     return 0
+                restart = None
             window = MainWindow(database.path, storage, database)
             widgets.callback(_dispose_window, window)
             window.show()
@@ -176,15 +188,20 @@ def main() -> int:
                 QTimer.singleShot(200, app.quit)
             return app.exec()
     except Exception as error:
-        if args.smoke_test:
+        if restart:
+            from proficentr.updater import record_restart_failure
+            return record_restart_failure(restart, stage, error)
+        if args.smoke_test or app is None:
             if sys.stderr is not None:
                 print(f"Smoke test failed: {type(error).__name__} at line {error.__traceback__.tb_lineno}", file=sys.stderr)
             return 1
         QMessageBox.critical(None, "Ошибка запуска", f"Не удалось запустить приложение.\n{error}")
         return 1
     finally:
-        app.setWindowIcon(QIcon())
-        app.removeTranslator(translator)
+        if app is not None:
+            app.setWindowIcon(QIcon())
+            if translator is not None:
+                app.removeTranslator(translator)
         locks.close()
 
 

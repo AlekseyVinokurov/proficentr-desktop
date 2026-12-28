@@ -16,6 +16,7 @@ import shutil
 import subprocess  # nosec B404 # explicit signed onedir executable paths, no shell.
 import sys
 import time
+from traceback import walk_tb
 import uuid
 
 
@@ -51,7 +52,10 @@ def switch(install: Path, staged: Path, database: Path, work: Path, *, launch=su
     if previous.exists():
         raise RuntimeError("Сохранена предыдущая версия. Сначала проверьте её и перенесите вручную.")
     # Probe runs the new code against a copy. No production migration before successful probe.
-    probe = subprocess.run([str(staged / "Proficentr.exe"), "--update-probe", str(database)], timeout=120, check=False)  # nosec B603 # executable from verified staged package.
+    # Both children are independent frozen applications, not workers of the onefile helper.
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    probe = subprocess.run(  # nosec B603 # executable from verified staged package.
+        [str(staged / "Proficentr.exe"), "--update-probe", str(database)], env=env, timeout=120, check=False)
     if probe.returncode:
         raise RuntimeError("Пробный запуск или проверка миграций не прошли.")
     ready = work / "ready"
@@ -67,7 +71,7 @@ def switch(install: Path, staged: Path, database: Path, work: Path, *, launch=su
     try:
         staged.rename(install)
         launch_attempted = True
-        process = launch([str(install / "Proficentr.exe"), "--update-ready", str(ready)], cwd=install)
+        process = launch([str(install / "Proficentr.exe"), "--update-ready", str(ready)], cwd=install, env=env)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if ready.is_file():
@@ -142,16 +146,49 @@ def rollback_database(database: Path, safety: Path) -> None:
             undo.pop_all()
 
 
-def validate_restart(ready):
+def _restart_work(ready: Path) -> Path:
+    work = ready.parent.resolve(strict=True)
     if (not getattr(sys, "frozen", False) or ready.name != "ready"
             or not ready.parent.name.startswith(".proficentr-update-")
-            or ready.parent.parent.resolve() != Path(sys.executable).resolve().parent.parent
-            or ready.exists() or (ready.parent / "accepted").exists()):
+            or work != ready.parent.parent.resolve(strict=True) / ready.parent.name
+            or work.parent != Path(sys.executable).resolve(strict=True).parent.parent):
         raise RuntimeError("Недопустимый запрос перезапуска.")
-    plan = json.loads((ready.parent / "plan.json").read_bytes())
-    if (Path(plan["install"]) != Path(sys.executable).resolve().parent
-            or plan["version"] != updates.VERSION or Path(plan["database"]) != Storage(settings.data_directory()).database_path):
-        raise RuntimeError("Версия или хранилище не соответствует плану обновления.")
+    return work
+
+
+def _planned_install(value: str) -> Path:
+    install = Path(value)
+    if not install.is_absolute():
+        raise RuntimeError("Не указан абсолютный путь установки.")
+    return install.resolve(strict=True)
+
+
+def validate_restart(ready: Path) -> None:
+    work = _restart_work(ready)
+    if ready.exists() or (work / "accepted").exists():
+        raise RuntimeError("Недопустимый запрос перезапуска.")
+    plan = json.loads((work / "plan.json").read_bytes())
+    if _planned_install(plan["install"]) != Path(sys.executable).resolve(strict=True).parent:
+        raise RuntimeError("Каталог программы не соответствует плану обновления.")
+    if plan["version"] != updates.VERSION:
+        raise RuntimeError("Версия не соответствует плану обновления.")
+    if Path(plan["database"]) != Storage(settings.data_directory()).database_path:
+        raise RuntimeError("Хранилище не соответствует плану обновления.")
+
+
+def record_restart_failure(ready: Path, stage: str, error: Exception) -> int:
+    """Windowed executables have no reliable stderr. Never log exception text or local values."""
+    location = "unknown:0"
+    for frame, line in walk_tb(error.__traceback__):
+        if frame.f_code is acknowledge.__code__:
+            stage = "acknowledge"
+        location = f"{frame.f_code.co_name}:{line}"
+    try:
+        with (_restart_work(ready) / "restart-error.txt").open("x", encoding="ascii") as stream:
+            stream.write(f"{stage} {type(error).__name__} {location}")
+    except (OSError, RuntimeError, ValueError):
+        return 2
+    return 1
 
 
 def acknowledge(ready):
@@ -177,9 +214,10 @@ def authorize(session, work, install, database, pid, version):
     manifest = _manifest(work, version)
     if manifest["schema"] < session.db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]:
         raise ValueError("Обновление несовместимо с текущей схемой.")
-    if database.resolve() != Path(session.db.execute("PRAGMA database_list").fetchone()[2]).resolve():
+    database = database.resolve(strict=True)
+    if database != Path(session.db.execute("PRAGMA database_list").fetchone()[2]).resolve(strict=True):
         raise ValueError("Изменилось хранилище.")
-    plan = dict(pid=pid, install=str(install), database=str(database), version=version,
+    plan = dict(pid=pid, install=str(install.resolve(strict=True)), database=str(database), version=version,
                 checksum=manifest["sha256"], nonce=uuid.uuid4().hex)
     raw = json.dumps(plan).encode()
     with session._write():
@@ -214,7 +252,7 @@ def apply(plan_path: Path) -> int:
         plan = json.loads(raw)
         storage = Storage(settings.data_directory())
         database = storage.database_path
-        install = Path(plan["install"]).resolve()
+        install = _planned_install(plan["install"])
         if (install.parent != work.parent or install == work or Path(plan["database"]) != database
                 or install.is_relative_to(storage.root) or storage.root.is_relative_to(install)
                 or not (install / "Proficentr.exe").is_file()):

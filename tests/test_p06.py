@@ -170,7 +170,10 @@ def test_update_permit_signature_and_migration_rollback(store, signed, tmp_path,
     with pytest.raises(PermissionError):
         updater.authorize(store.session, work, install, db, 1, details["version"])
     store.session.login("Управление", store.password)
-    plan = updater.authorize(store.session, work, install, db, 1, details["version"])
+    plan = updater.authorize(store.session, work, work / ".." / install.name, db, 1, details["version"])
+    authorized = json.loads(plan.read_bytes())
+    assert authorized["install"] == str(install.resolve(strict=True))
+    assert authorized["database"] == str(db.resolve(strict=True))
     store.db.close()
     with pytest.raises(PermissionError):
         updater._consume(db, plan.read_bytes() + b" ")

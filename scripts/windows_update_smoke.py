@@ -3,6 +3,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import re
 import runpy
 import secrets
 from pathlib import Path
@@ -39,15 +40,28 @@ from proficentr.contracts import Contract
 from docx import Document
 
 
+def restart_diagnostic(work: Path) -> str:
+    path = work / "restart-error.txt"
+    if path.is_file():
+        with path.open("rb") as stream:
+            detail = stream.read(256)
+        if re.fullmatch(rb"[a-z_]+ [A-Za-z0-9_]+ [A-Za-z0-9_<>]+:[0-9]+", detail):
+            return detail.decode("ascii")
+    return "no restart diagnostic"
+
+
 def wait_file(path, process, seconds=120):
     deadline=time.monotonic()+seconds
     while time.monotonic()<deadline:
         if path.exists():return
-        if (path.parent/'result.txt').exists():
-            raise RuntimeError((path.parent/'result.txt').read_text(encoding='utf-8'))
-        if process.poll() is not None:raise RuntimeError('Helper exited before confirmation')
+        result = path.parent / "result.txt"
+        if result.exists():
+            message = result.read_text(encoding="utf-8")
+            raise RuntimeError(f"{message} [{restart_diagnostic(path.parent)}]")
+        if process.poll() is not None:
+            raise RuntimeError(f"Helper exited before confirmation [{restart_diagnostic(path.parent)}]")
         time.sleep(.2)
-    raise TimeoutError('Frozen update did not finish')
+    raise TimeoutError(f"Frozen update did not finish [{restart_diagnostic(path.parent)}]")
 
 
 def fixture_helper(root, public_key):
@@ -65,7 +79,7 @@ def fixture_helper(root, public_key):
 
 def check_failures(root, helper, work, name, install, storage, password, pid, target, file_id, expected):
     import sqlite3
-    for scenario in ("signature", "checksum", "interrupt", "startup"):
+    for scenario in ("signature", "checksum", "interrupt", "startup", "wrong-storage"):
         test = root / (".proficentr-update-" + scenario)
         test.mkdir()
         for item in ("manifest.json", "manifest.sig", name):
@@ -86,7 +100,11 @@ def check_failures(root, helper, work, name, install, storage, password, pid, ta
         elif scenario == "interrupt":
             assert (test / "interrupted").exists()
         else:
-            assert (test / "started").exists()
+            if scenario == "wrong-storage":
+                assert not (test / "ready").exists() and not (test / "accepted").exists()
+                assert restart_diagnostic(test).startswith("validate_restart RuntimeError validate_restart:")
+            else:
+                assert (test / "started").exists()
             assert updater.ROLLBACK_VERIFIED in (test / "result.txt").read_text(encoding="utf-8")
         with Database(storage.database_path) as db:
             db.access.login("Synthetic", password)
@@ -119,7 +137,7 @@ def main():
     bundle=Path('dist/Proficentr').resolve()
     archive=next(Path('dist').glob('Proficentr-*-Windows.zip')).resolve()
     with tempfile.TemporaryDirectory(prefix='proficentr-update-') as folder:
-        root=Path(folder)
+        root=Path(folder).resolve(strict=True)
         os.environ['LOCALAPPDATA']=str(root/'config')
         os.environ['PROFICENTR_DATA_DIR']=str(root/'user-data')
         check_upgrade(root, bundle)

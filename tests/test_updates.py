@@ -159,6 +159,59 @@ def test_no_network():
         socket.create_connection(('example.com',443))
 
 
+def test_restart_requires_same_install_version_and_storage(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    install = root / "app"
+    install.mkdir()
+    executable = install / "Proficentr.exe"
+    executable.touch()
+    work = root / ".proficentr-update-test"
+    work.mkdir()
+    ready = work / "ready"
+    database = root / "data" / "database" / "proficentr.sqlite3"
+    database.parent.mkdir(parents=True)
+    database.touch()
+    monkeypatch.setenv("PROFICENTR_DATA_DIR", str(root / "data"))
+    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(updater.sys, "executable", str(executable))
+    # A legacy plan may spell the same directory differently from the frozen executable.
+    plan = dict(install=str(work / ".." / install.name), database=str(database), version=updates.VERSION)
+    path = work / "plan.json"
+    path.write_text(json.dumps(plan))
+    updater.validate_restart(ready)
+    for change in (dict(install=str(work)), dict(install="."), dict(database=str(root / "other")),
+                   dict(version="0.1.0")):
+        path.write_text(json.dumps({**plan, **change}))
+        with pytest.raises(RuntimeError):
+            updater.validate_restart(ready)
+    path.write_text(json.dumps(plan))
+    for marker in (ready, work / "accepted"):
+        marker.touch()
+        with pytest.raises(RuntimeError):
+            updater.validate_restart(ready)
+        marker.unlink()
+
+
+def test_restart_diagnostic_omits_exception_text_and_paths(tmp_path, monkeypatch):
+    install = tmp_path / "app"
+    install.mkdir()
+    executable = install / "Proficentr.exe"
+    executable.touch()
+    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(updater.sys, "executable", str(executable))
+    work = tmp_path / ".proficentr-update-private"
+    work.mkdir()
+    (work / "starting").touch()
+    ready = work / "ready"
+    with pytest.raises(FileExistsError) as failure:
+        updater.acknowledge(ready)
+    assert updater.record_restart_failure(ready, "credentials", failure.value) == 1
+    detail = (work / "restart-error.txt").read_text(encoding="ascii")
+    assert detail.startswith("acknowledge FileExistsError ")
+    assert "private" not in detail and str(tmp_path) not in detail
+    assert not ready.exists()
+
+
 def test_switch_success_and_preserve_storage(tmp_path,monkeypatch):
     install=tmp_path/'app';install.mkdir();(install/'old').write_text('old')
     staged=tmp_path/'stage';staged.mkdir();(staged/'new').write_text('new')
@@ -167,8 +220,16 @@ def test_switch_success_and_preserve_storage(tmp_path,monkeypatch):
         connection.connection.execute("INSERT INTO training_center(id,full_name) VALUES (1,'Synthetic')")
         connection.connection.commit()
     before=db.read_bytes()
-    monkeypatch.setattr(updater.subprocess,'run',lambda *a,**k:SimpleNamespace(returncode=0))
+    monkeypatch.setenv("PROFICENTR_DATA_DIR", str(data))
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    def probe(args, **kwargs):
+        assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(updater.subprocess, "run", probe)
     def launch(args,**kwargs):
+        assert kwargs["env"]["PROFICENTR_DATA_DIR"] == str(data)
+        assert kwargs["env"]["QT_QPA_PLATFORM"] == "offscreen"
+        assert kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
         Path(args[-1]).write_text('ready')
         return SimpleNamespace(poll=lambda:None)
     updater.switch(install,staged,db,tmp_path,launch=launch)
